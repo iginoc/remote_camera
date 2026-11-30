@@ -8,6 +8,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.drawable.GradientDrawable
@@ -24,6 +25,7 @@ import android.text.InputType
 import android.util.Log
 import android.view.Gravity
 import android.view.View
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -62,6 +64,8 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import android.widget.ScrollView
 import java.nio.ByteBuffer
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -95,6 +99,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var recognizeLegoButton: ImageButton
     private lateinit var loadPhotoButton: ImageButton
     private lateinit var captureButton: ImageButton
+    private lateinit var greenCaptureButton: ImageButton
     private lateinit var switchCameraButton: ImageButton
     private lateinit var settingsButton: ImageButton
     private lateinit var closeButton: ImageButton
@@ -190,6 +195,11 @@ class MainActivity : AppCompatActivity() {
     private val FIXED_PORT = 9000
     private var localPort: Int = -1
     private var serverSocket: ServerSocket? = null
+    private var masterWebServerThread: Thread? = null
+    private var masterServerSocket: ServerSocket? = null
+    @Volatile private var isMasterWebServerRunning = false
+    @Volatile private var lastWebPreviewBytes: ByteArray? = null
+    private val masterCapturedPhotosList = Collections.synchronizedList(mutableListOf<ByteArray>())
     private var registrationListener: NsdManager.RegistrationListener? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     private var isReconnecting = true
@@ -267,6 +277,9 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         try {
+            isReconnecting = true
+            isClosingApp = false
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             enableEdgeToEdge()
             setContentView(R.layout.activity_main)
 
@@ -288,6 +301,7 @@ class MainActivity : AppCompatActivity() {
             recognizeLegoButton = findViewById(R.id.recognizeLegoButton)
             loadPhotoButton = findViewById(R.id.loadPhotoButton)
             captureButton = findViewById(R.id.captureButton)
+            greenCaptureButton = findViewById(R.id.greenCaptureButton)
             switchCameraButton = findViewById(R.id.switchCameraButton)
             settingsButton = findViewById(R.id.settingsButton)
             closeButton = findViewById(R.id.closeButton)
@@ -310,7 +324,8 @@ class MainActivity : AppCompatActivity() {
                     val resText = when (progress) {
                         0 -> "Risoluzione: Bassa (HD)"
                         1 -> "Risoluzione: Media (Full HD)"
-                        else -> "Risoluzione: Alta (Massima)"
+                        2 -> "Risoluzione: Alta (Massima)"
+                        else -> "Risoluzione: Massima (RAW)"
                     }
                     resolutionLabelTextView.text = resText
                     if (fromUser) {
@@ -493,7 +508,9 @@ class MainActivity : AppCompatActivity() {
             saveDrawingButton.setOnClickListener {
                 val editedBitmap = drawingView.getCombinedBitmap()
                 if (editedBitmap != null) {
-                    saveImage(editedBitmap)
+                    thread {
+                        saveImage(editedBitmap)
+                    }
                 }
             }
 
@@ -515,6 +532,17 @@ class MainActivity : AppCompatActivity() {
 
             captureButton.setOnClickListener {
                 captureRemoteImage()
+            }
+
+            greenCaptureButton.setOnClickListener {
+                enableAutofocus(false)
+                autofocusSwitch.isChecked = false
+                if (isMaster) {
+                    takeSequentialPhotos(null, 10, 0, mutableListOf())
+                } else {
+                    statusTextView.text = "Richiesta 10 foto in sequenza al Master..."
+                    sendControlMessageToMaster("CMD_TAKE_10_PHOTOS")
+                }
             }
 
             closeButton.setOnClickListener {
@@ -555,11 +583,13 @@ class MainActivity : AppCompatActivity() {
 
         if (isMaster) {
             checkCameraPermission()
+            startMasterWebServer()
             if (broadcast) {
                 broadcastControlMessage("CMD_CLAIM_MASTER:${Build.MODEL.replace(":", "_")}")
             }
         } else {
             stopCamera()
+            stopMasterWebServer()
             if (broadcast) {
                 broadcastControlMessage("CMD_SET_ROLE:SLAVE")
             }
@@ -578,6 +608,7 @@ class MainActivity : AppCompatActivity() {
             localPreviewView.visibility = View.VISIBLE
             bottomActionsBar.visibility = View.VISIBLE
             captureButton.visibility = View.VISIBLE
+            greenCaptureButton.visibility = View.VISIBLE
             editPhotoButton.visibility = if (lastCapturedPhoto != null) View.VISIBLE else View.GONE
             recognizeLegoButton.visibility = View.VISIBLE
             loadPhotoButton.visibility = View.VISIBLE
@@ -605,6 +636,7 @@ class MainActivity : AppCompatActivity() {
             remoteImageView.visibility = View.GONE
             bottomActionsBar.visibility = View.VISIBLE
             captureButton.visibility = View.VISIBLE
+            greenCaptureButton.visibility = View.VISIBLE
             recognizeLegoButton.visibility = View.VISIBLE
             loadPhotoButton.visibility = View.VISIBLE
             focusControlLayout.visibility = View.VISIBLE
@@ -619,6 +651,7 @@ class MainActivity : AppCompatActivity() {
             remoteImageView.visibility = View.VISIBLE
             localPreviewView.visibility = View.GONE
             captureButton.visibility = View.VISIBLE
+            greenCaptureButton.visibility = View.VISIBLE
             focusControlLayout.visibility = View.VISIBLE
 
             sendControlMessageToMaster("CMD_START_STREAM")
@@ -627,6 +660,7 @@ class MainActivity : AppCompatActivity() {
             cameraContainer.visibility = View.GONE
             remoteImageView.visibility = View.GONE
             captureButton.visibility = View.GONE
+            greenCaptureButton.visibility = View.GONE
             focusControlLayout.visibility = View.GONE
 
             sendControlMessageToMaster("CMD_STOP_STREAM")
@@ -635,10 +669,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateConnectionStatusUI() {
         val count = connectedPeers.size
+        val webUrl = "http://${getLocalIpAddress()}:8080"
         if (count == 0) {
             remoteIpTextView.text = "Dispositivi connessi: 0"
             statusTextView.text = if (isMaster) {
-                "Modalità: MASTER (In attesa di slave a cui trasmettere)"
+                "MASTER: In attesa di slave | Web: $webUrl"
             } else {
                 "Modalità: SLAVE (In attesa del Master)"
             }
@@ -651,7 +686,7 @@ class MainActivity : AppCompatActivity() {
             remoteIpTextView.text = "Connessi ($count): $peerList"
             statusTextView.text = if (isMaster) {
                 val slavesCount = synchronized(connectedPeers) { connectedPeers.values.count { it.role == "SLAVE" } }
-                "MASTER: In streaming a $slavesCount Slave"
+                "MASTER: In streaming a $slavesCount Slave | Web: $webUrl"
             } else {
                 val masterPeer = synchronized(connectedPeers) { connectedPeers.values.find { it.role == "MASTER" } }
                 val masterName = masterPeer?.deviceName ?: masterPeer?.remoteIp ?: "In ricerca Master..."
@@ -1699,24 +1734,64 @@ class MainActivity : AppCompatActivity() {
         sendDataToPeer(masterPeer, 1, "CMD_TAKE_PHOTO".toByteArray())
     }
 
-    private fun saveImage(bitmap: Bitmap) {
+    private fun saveImageBytes(bytes: ByteArray, folder: String = "DCIM/remotecamera"): Boolean {
+        if (bytes.isEmpty()) {
+            Log.e("RemoteCamera", "Errore salvataggio: byte vuoti")
+            return false
+        }
+        if (isMaster) {
+            synchronized(masterCapturedPhotosList) {
+                masterCapturedPhotosList.add(bytes)
+                while (masterCapturedPhotosList.size > 50) {
+                    masterCapturedPhotosList.removeAt(0)
+                }
+            }
+        }
         val filename = "Remote_${System.currentTimeMillis()}.jpg"
+        var imageUri: Uri? = null
         try {
             val contentValues = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
                 put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/remote")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, folder)
             }
-            val imageUri: Uri? = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
-            val fos = imageUri?.let { contentResolver.openOutputStream(it) }
-            fos?.use {
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 100, it)
+            imageUri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
+            if (imageUri == null) {
+                Log.e("RemoteCamera", "Errore inserimento MediaStore")
+                return false
+            }
+            val fos = contentResolver.openOutputStream(imageUri)
+            if (fos != null) {
+                fos.use { out ->
+                    out.write(bytes)
+                    out.flush()
+                }
                 runOnUiThread {
                     statusTextView.text = "Foto salvata!"
                 }
+                return true
+            } else {
+                contentResolver.delete(imageUri, null, null)
+                Log.e("RemoteCamera", "Impossibile aprire OutputStream per $imageUri")
+                return false
             }
         } catch (e: Exception) {
-            Log.e("RemoteCamera", "Errore salvataggio: ${e.message}")
+            Log.e("RemoteCamera", "Errore salvataggio foto: ${e.message}", e)
+            if (imageUri != null) {
+                try { contentResolver.delete(imageUri, null, null) } catch (ex: Exception) {}
+            }
+            return false
+        }
+    }
+
+    private fun saveImage(bitmap: Bitmap, folder: String = "DCIM/remotecamera"): Boolean {
+        val stream = ByteArrayOutputStream()
+        return if (bitmap.compress(Bitmap.CompressFormat.JPEG, 95, stream)) {
+            val bytes = stream.toByteArray()
+            saveImageBytes(bytes, folder)
+        } else {
+            Log.e("RemoteCamera", "Errore compressione bitmap per salvataggio")
+            false
         }
     }
 
@@ -1800,7 +1875,7 @@ class MainActivity : AppCompatActivity() {
                 activeImageCapture = imageCapture
 
                 imageAnalysis.setAnalyzer(cameraExecutor) { imageProxy ->
-                    if (isMaster && connectedPeers.isNotEmpty() && isStreamingRequested) {
+                    if (isMaster) {
                         try {
                             val bitmap = imageProxy.toBitmap()
                             val rotation = imageProxy.imageInfo.rotationDegrees
@@ -1814,20 +1889,23 @@ class MainActivity : AppCompatActivity() {
                             val stream = ByteArrayOutputStream()
                             outBitmap.compress(Bitmap.CompressFormat.JPEG, 35, stream)
                             val bytes = stream.toByteArray()
+                            lastWebPreviewBytes = bytes
 
-                            val slavePeers = synchronized(connectedPeers) {
-                                connectedPeers.values.filter { it.role == "SLAVE" }
-                            }
-                            for (slave in slavePeers) {
-                                try {
-                                    synchronized(slave.outputStream) {
-                                        slave.outputStream.writeByte(2)
-                                        slave.outputStream.writeInt(bytes.size)
-                                        slave.outputStream.write(bytes)
-                                        slave.outputStream.flush()
+                            if (connectedPeers.isNotEmpty() && isStreamingRequested) {
+                                val slavePeers = synchronized(connectedPeers) {
+                                    connectedPeers.values.filter { it.role == "SLAVE" }
+                                }
+                                for (slave in slavePeers) {
+                                    try {
+                                        synchronized(slave.outputStream) {
+                                            slave.outputStream.writeByte(2)
+                                            slave.outputStream.writeInt(bytes.size)
+                                            slave.outputStream.write(bytes)
+                                            slave.outputStream.flush()
+                                        }
+                                    } catch (e: Exception) {
+                                        disconnectPeer(slave.remoteIp)
                                     }
-                                } catch (e: Exception) {
-                                    disconnectPeer(slave.remoteIp)
                                 }
                             }
 
@@ -1858,17 +1936,34 @@ class MainActivity : AppCompatActivity() {
     private fun scaleBitmapMaxDimension(bmp: Bitmap, maxDim: Int): Bitmap {
         val w = bmp.width
         val h = bmp.height
+        if (w <= 0 || h <= 0) return bmp
         if (w <= maxDim && h <= maxDim) return bmp
         val scale = maxDim.toFloat() / Math.max(w, h)
-        val newW = (w * scale).toInt()
-        val newH = (h * scale).toInt()
+        val newW = (w * scale).toInt().coerceAtLeast(1)
+        val newH = (h * scale).toInt().coerceAtLeast(1)
         val scaled = Bitmap.createScaledBitmap(bmp, newW, newH, true)
         if (scaled !== bmp) bmp.recycle()
         return scaled
     }
 
+    private fun makeOpaqueBitmap(bmp: Bitmap): Bitmap {
+        val w = bmp.width.coerceAtLeast(1)
+        val h = bmp.height.coerceAtLeast(1)
+        val opaqueBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(opaqueBmp)
+        canvas.drawColor(Color.WHITE)
+        canvas.drawBitmap(bmp, 0f, 0f, null)
+        if (opaqueBmp !== bmp) {
+            bmp.recycle()
+        }
+        return opaqueBmp
+    }
+
     private fun takeHighResPhoto(requesterPeer: PeerConnection?) {
         val capture = activeImageCapture ?: return
+        val wasStreaming = isStreamingRequested
+        isStreamingRequested = false // Pausa temporanea dello streaming video per liberare banda sulla socket
+
         capture.takePicture(cameraExecutor, object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
                 try {
@@ -1882,16 +1977,32 @@ class MainActivity : AppCompatActivity() {
                         1 -> scaleBitmapMaxDimension(rotatedBitmap, 1920)
                         else -> rotatedBitmap
                     }
+                    val opaqueBitmap = makeOpaqueBitmap(scaledBitmap)
                     val stream = ByteArrayOutputStream()
-                    scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 95, stream)
-                    val photoBytes = stream.toByteArray()
+                    val compressQuality = if (currentResolutionLevel >= 3) 100 else 95
+                    opaqueBitmap.compress(Bitmap.CompressFormat.JPEG, compressQuality, stream)
+                    var photoBytes = stream.toByteArray()
+                    if (photoBytes.isEmpty()) {
+                        val fallbackStream = ByteArrayOutputStream()
+                        opaqueBitmap.compress(Bitmap.CompressFormat.JPEG, 80, fallbackStream)
+                        photoBytes = fallbackStream.toByteArray()
+                    }
+                    if (photoBytes.isEmpty()) {
+                        val dummyBmp = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888)
+                        val c = Canvas(dummyBmp)
+                        c.drawColor(Color.WHITE)
+                        val dummyStream = ByteArrayOutputStream()
+                        dummyBmp.compress(Bitmap.CompressFormat.JPEG, 90, dummyStream)
+                        photoBytes = dummyStream.toByteArray()
+                        dummyBmp.recycle()
+                    }
 
-                    // Salva la foto locale sul Master e mostrala (senza riciclarla perché usata da lastCapturedPhoto / remoteImageView)
-                    saveImage(scaledBitmap)
-                    lastCapturedPhoto = scaledBitmap
+                    // Salva la foto locale sul Master e mostrala
+                    saveImageBytes(photoBytes)
+                    lastCapturedPhoto = opaqueBitmap
 
                     runOnUiThread {
-                        remoteImageView.setImageBitmap(scaledBitmap)
+                        remoteImageView.setImageBitmap(opaqueBitmap)
                         remoteImageView.visibility = View.VISIBLE
                         cameraContainer.visibility = View.VISIBLE
                         localPreviewView.visibility = View.GONE
@@ -1912,7 +2023,7 @@ class MainActivity : AppCompatActivity() {
                         sendDataToPeer(requesterPeer, 3, photoBytes)
                         if (isPendingLegoRecognition) {
                             isPendingLegoRecognition = false
-                            performLegoRecognitionForPeer(requesterPeer, scaledBitmap)
+                            performLegoRecognitionForPeer(requesterPeer, opaqueBitmap)
                         }
                     } else {
                         val slaves = synchronized(connectedPeers) { connectedPeers.values.filter { it.role == "SLAVE" } }
@@ -1921,19 +2032,22 @@ class MainActivity : AppCompatActivity() {
                         }
                         if (isPendingLegoRecognition) {
                             isPendingLegoRecognition = false
-                            performLegoRecognitionForPeer(null, scaledBitmap)
+                            performLegoRecognitionForPeer(null, opaqueBitmap)
                         }
                     }
 
                     image.close()
                     bitmap.recycle()
                 } catch (e: Exception) {
-                    Log.e("RemoteCamera", "Errore elaborazione foto scattata: ${e.message}")
+                    Log.e("RemoteCamera", "Errore elaborazione foto scattata: ${e.message}", e)
+                } finally {
+                    isStreamingRequested = wasStreaming
                 }
             }
 
             override fun onError(exception: ImageCaptureException) {
-                Log.e("RemoteCamera", "Scatto foto fallito: ${exception.message}")
+                Log.e("RemoteCamera", "Scatto foto fallito: ${exception.message}", exception)
+                isStreamingRequested = wasStreaming
             }
         })
     }
@@ -1945,6 +2059,235 @@ class MainActivity : AppCompatActivity() {
                 camera = null
                 activeImageCapture = null
             } catch (e: Exception) {}
+        }
+    }
+
+    private fun stackFocusBitmaps(bitmaps: List<Bitmap>): Bitmap? {
+        if (bitmaps.isEmpty()) return null
+        
+        // Scale down bitmaps for focus stacking analysis to prevent OutOfMemoryError (max dimension 1024)
+        val processedBitmaps = mutableListOf<Bitmap>()
+        val scaledBitmapsToRecycle = mutableListOf<Bitmap>()
+        
+        for (bmp in bitmaps) {
+            val scaled = if (bmp.width > 1024 || bmp.height > 1024) {
+                val s = scaleBitmapMaxDimension(bmp, 1024)
+                scaledBitmapsToRecycle.add(s)
+                s
+            } else {
+                bmp
+            }
+            processedBitmaps.add(scaled)
+        }
+
+        try {
+            val width = processedBitmaps[0].width
+            val height = processedBitmaps[0].height
+
+            val validBitmaps = processedBitmaps.filter { it.width == width && it.height == height }
+            if (validBitmaps.isEmpty()) return null
+
+            val n = validBitmaps.size
+            val pixelsList = Array(n) { i ->
+                val bmp = validBitmaps[i]
+                val pixels = IntArray(width * height)
+                bmp.getPixels(pixels, 0, width, 0, 0, width, height)
+                pixels
+            }
+
+            val grayList = Array(n) { i ->
+                val pixels = pixelsList[i]
+                val gray = FloatArray(width * height)
+                for (idx in pixels.indices) {
+                    val p = pixels[idx]
+                    val r = (p shr 16) and 0xff
+                    val g = (p shr 8) and 0xff
+                    val b = p and 0xff
+                    gray[idx] = 0.299f * r + 0.587f * g + 0.114f * b
+                }
+                gray
+            }
+
+            val sharpnessList = Array(n) { i ->
+                val gray = grayList[i]
+                val sharpness = FloatArray(width * height)
+                for (y in 1 until height - 1) {
+                    val rowOffset = y * width
+                    for (x in 1 until width - 1) {
+                        val idx = rowOffset + x
+                        val lap = kotlin.math.abs(
+                            gray[idx - width] + gray[idx + width] + gray[idx - 1] + gray[idx + 1] - 4f * gray[idx]
+                        )
+                        sharpness[idx] = lap
+                    }
+                }
+                sharpness
+            }
+
+            val blockSize = 16
+            val outPixels = IntArray(width * height)
+
+            val blocksX = (width + blockSize - 1) / blockSize
+            val blocksY = (height + blockSize - 1) / blockSize
+
+            for (by in 0 until blocksY) {
+                for (bx in 0 until blocksX) {
+                    val startX = bx * blockSize
+                    val startY = by * blockSize
+                    val endX = minOf(startX + blockSize, width)
+                    val endY = minOf(startY + blockSize, height)
+
+                    var bestBmpIndex = 0
+                    var maxAvgSharpness = -1f
+
+                    for (i in 0 until n) {
+                        val sharpness = sharpnessList[i]
+                        var sumSharpness = 0f
+                        var count = 0
+                        for (y in startY until endY) {
+                            val rowOff = y * width
+                            for (x in startX until endX) {
+                                sumSharpness += sharpness[rowOff + x]
+                                count++
+                            }
+                        }
+                        val avg = if (count > 0) sumSharpness / count else 0f
+                        if (avg > maxAvgSharpness) {
+                            maxAvgSharpness = avg
+                            bestBmpIndex = i
+                        }
+                    }
+
+                    val bestPixels = pixelsList[bestBmpIndex]
+                    for (y in startY until endY) {
+                        val rowOff = y * width
+                        for (x in startX until endX) {
+                            val idx = rowOff + x
+                            outPixels[idx] = bestPixels[idx] or 0xFF000000.toInt()
+                        }
+                    }
+                }
+            }
+
+            return Bitmap.createBitmap(outPixels, width, height, Bitmap.Config.ARGB_8888)
+        } finally {
+            for (bmp in scaledBitmapsToRecycle) {
+                try {
+                    bmp.recycle()
+                } catch (e: Exception) {}
+            }
+        }
+    }
+
+    private fun takeSequentialPhotos(requesterPeer: PeerConnection?, count: Int, currentIndex: Int, bitmapsList: MutableList<Bitmap>) {
+        if (currentIndex >= count) {
+            runOnUiThread {
+                statusTextView.text = "Fusione focus stacking (10 foto) in corso..."
+            }
+            thread {
+                val mergedBitmap = stackFocusBitmaps(bitmapsList)
+                if (mergedBitmap != null) {
+                    val opaqueMerged = makeOpaqueBitmap(mergedBitmap)
+                    val stream = ByteArrayOutputStream()
+                    opaqueMerged.compress(Bitmap.CompressFormat.JPEG, 95, stream)
+                    var mergedBytes = stream.toByteArray()
+                    if (mergedBytes.isEmpty()) {
+                        val fallbackStream = ByteArrayOutputStream()
+                        opaqueMerged.compress(Bitmap.CompressFormat.JPEG, 80, fallbackStream)
+                        mergedBytes = fallbackStream.toByteArray()
+                    }
+                    if (mergedBytes.isEmpty()) {
+                        val dummyBmp = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888)
+                        val c = Canvas(dummyBmp)
+                        c.drawColor(Color.WHITE)
+                        val dummyStream = ByteArrayOutputStream()
+                        dummyBmp.compress(Bitmap.CompressFormat.JPEG, 90, dummyStream)
+                        mergedBytes = dummyStream.toByteArray()
+                        dummyBmp.recycle()
+                    }
+
+                    saveImageBytes(mergedBytes, "DCIM/remotecamera")
+                    lastCapturedPhoto = opaqueMerged
+
+                    if (requesterPeer != null) {
+                        sendDataToPeer(requesterPeer, 3, mergedBytes)
+                    } else {
+                        val slaves = synchronized(connectedPeers) { connectedPeers.values.filter { it.role == "SLAVE" } }
+                        for (slave in slaves) {
+                            sendDataToPeer(slave, 3, mergedBytes)
+                        }
+                    }
+
+                    runOnUiThread {
+                        remoteImageView.setImageBitmap(opaqueMerged)
+                        remoteImageView.visibility = View.VISIBLE
+                        cameraContainer.visibility = View.VISIBLE
+                        localPreviewView.visibility = View.GONE
+                        bottomActionsBar.visibility = View.VISIBLE
+                        scanButton.visibility = View.VISIBLE
+                        editPhotoButton.visibility = View.VISIBLE
+                        recognizeLegoButton.visibility = View.VISIBLE
+                        loadPhotoButton.visibility = View.VISIBLE
+                        statusTextView.text = "Foto nitida unita (Focus Stacking) salvata e trasferita!"
+                    }
+                } else {
+                    runOnUiThread {
+                        statusTextView.text = "Errore fusione foto"
+                    }
+                }
+
+                for (bmp in bitmapsList) {
+                    try { bmp.recycle() } catch (e: Exception) {}
+                }
+            }
+            return
+        }
+
+        val targetFocus = (currentIndex * 10f).coerceAtMost(100f) / 100f
+        runOnUiThread {
+            autofocusSwitch.isChecked = false
+            focusSeekBar.visibility = View.VISIBLE
+            focusSeekBar.progress = (targetFocus * 100).toInt()
+        }
+        setManualFocus(targetFocus)
+
+        thread {
+            Thread.sleep(300)
+
+            val capture = activeImageCapture
+            if (capture == null) {
+                return@thread
+            }
+
+            capture.takePicture(cameraExecutor, object : ImageCapture.OnImageCapturedCallback() {
+                override fun onCaptureSuccess(image: ImageProxy) {
+                    try {
+                        val bitmap = image.toBitmap()
+                        val rotation = image.imageInfo.rotationDegrees
+                        val matrix = Matrix()
+                        matrix.postRotate(rotation.toFloat())
+                        val rotatedBitmap = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+                        val scaledBitmap = scaleBitmapMaxDimension(rotatedBitmap, 1024)
+                        val opaqueBitmap = makeOpaqueBitmap(scaledBitmap)
+
+                        bitmapsList.add(opaqueBitmap)
+
+                        image.close()
+                        bitmap.recycle()
+                        if (rotatedBitmap !== scaledBitmap && rotatedBitmap !== opaqueBitmap) rotatedBitmap.recycle()
+
+                        takeSequentialPhotos(requesterPeer, count, currentIndex + 1, bitmapsList)
+                    } catch (e: Exception) {
+                        Log.e("RemoteCamera", "Errore elaborazione foto sequenziale: ${e.message}")
+                        takeSequentialPhotos(requesterPeer, count, currentIndex + 1, bitmapsList)
+                    }
+                }
+
+                override fun onError(exception: ImageCaptureException) {
+                    Log.e("RemoteCamera", "Scatto foto sequenziale fallito: ${exception.message}")
+                    takeSequentialPhotos(requesterPeer, count, currentIndex + 1, bitmapsList)
+                }
+            })
         }
     }
 
@@ -1963,21 +2306,585 @@ class MainActivity : AppCompatActivity() {
         return "Sconosciuto"
     }
 
+    private fun startMasterWebServer() {
+        if (isMasterWebServerRunning) return
+        isMasterWebServerRunning = true
+        masterWebServerThread = thread {
+            try {
+                val ss = ServerSocket()
+                ss.reuseAddress = true
+                ss.bind(InetSocketAddress(8080))
+                masterServerSocket = ss
+                Log.d("RemoteCamera", "Server Web Master avviato su http://${getLocalIpAddress()}:8080")
+
+                while (isMasterWebServerRunning && !ss.isClosed) {
+                    try {
+                        val clientSocket = ss.accept()
+                        thread {
+                            handleWebClient(clientSocket)
+                        }
+                    } catch (e: Exception) {
+                        if (ss.isClosed || !isMasterWebServerRunning) break
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("RemoteCamera", "Errore Server Web Master: ${e.message}")
+            } finally {
+                isMasterWebServerRunning = false
+            }
+        }
+    }
+
+    private fun stopMasterWebServer() {
+        isMasterWebServerRunning = false
+        try { masterServerSocket?.close() } catch (e: Exception) {}
+        masterServerSocket = null
+        masterWebServerThread = null
+    }
+
+    private fun handleWebClient(socket: Socket) {
+        try {
+            socket.soTimeout = 5000
+            val input = socket.getInputStream().bufferedReader()
+            val output = DataOutputStream(socket.getOutputStream())
+
+            val requestLine = input.readLine() ?: run {
+                socket.close()
+                return
+            }
+
+            val parts = requestLine.split(" ")
+            if (parts.size < 2) {
+                socket.close()
+                return
+            }
+            val fullUrl = parts[1]
+            val uri = Uri.parse(fullUrl)
+            val path = uri.path ?: "/"
+
+            var line: String?
+            while (input.readLine().also { line = it } != null && line!!.isNotEmpty()) {}
+
+            when (path) {
+                "/", "/index.html" -> {
+                    val html = getWebDashboardHtml(getLocalIpAddress())
+                    val bytes = html.toByteArray(Charsets.UTF_8)
+                    sendHttpResponse(output, "text/html; charset=utf-8", bytes)
+                }
+                "/frame" -> {
+                    val bytes = lastWebPreviewBytes ?: lastCapturedPhotoBytes()
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        sendHttpResponse(output, "image/jpeg", bytes, cacheable = false)
+                    } else {
+                        sendHttpResponse(output, "text/plain", "Nessun frame disponibile".toByteArray(), statusCode = 404)
+                    }
+                }
+                "/photo" -> {
+                    val bytes = lastCapturedPhotoBytes()
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        sendHttpResponse(output, "image/jpeg", bytes)
+                    } else {
+                        sendHttpResponse(output, "text/plain", "Nessuna foto salvata".toByteArray(), statusCode = 404)
+                    }
+                }
+                "/api/take_photo" -> {
+                    runOnUiThread { takeHighResPhoto(null) }
+                    sendHttpResponse(output, "text/plain", "Comando scatto foto eseguito sul Master".toByteArray())
+                }
+                "/api/take_10_photos" -> {
+                    runOnUiThread {
+                        enableAutofocus(false)
+                        autofocusSwitch.isChecked = false
+                        takeSequentialPhotos(null, 10, 0, mutableListOf())
+                    }
+                    sendHttpResponse(output, "text/plain", "Comando 10 foto sequenziali (Focus Stacking) avviato".toByteArray())
+                }
+                "/api/switch_camera" -> {
+                    runOnUiThread {
+                        toggleNextCamera()
+                    }
+                    sendHttpResponse(output, "text/plain", "Fotocamera cambiata".toByteArray())
+                }
+                "/api/set_zoom" -> {
+                    val valStr = uri.getQueryParameter("value")
+                    val valInt = valStr?.toIntOrNull() ?: 0
+                    runOnUiThread {
+                        zoomSeekBar.progress = valInt
+                        setZoomProgress(valInt)
+                    }
+                    sendHttpResponse(output, "text/plain", "Zoom impostato a $valInt%".toByteArray())
+                }
+                "/api/set_focus" -> {
+                    val valStr = uri.getQueryParameter("value")
+                    val valInt = valStr?.toIntOrNull() ?: 0
+                    runOnUiThread {
+                        autofocusSwitch.isChecked = false
+                        focusSeekBar.visibility = View.VISIBLE
+                        focusSeekBar.progress = valInt
+                        setManualFocus(valInt / 100f)
+                    }
+                    sendHttpResponse(output, "text/plain", "Messa a fuoco impostata a $valInt%".toByteArray())
+                }
+                "/api/set_af" -> {
+                    val enabled = uri.getQueryParameter("enabled") == "true"
+                    runOnUiThread {
+                        autofocusSwitch.isChecked = enabled
+                        focusSeekBar.visibility = if (enabled) View.GONE else View.VISIBLE
+                        enableAutofocus(enabled)
+                    }
+                    sendHttpResponse(output, "text/plain", "Autofocus ${if (enabled) "attivato" else "disattivato"}".toByteArray())
+                }
+                "/api/set_resolution" -> {
+                    val levelStr = uri.getQueryParameter("level")
+                    val level = levelStr?.toIntOrNull() ?: 1
+                    runOnUiThread {
+                        resolutionSeekBar.progress = level
+                        currentResolutionLevel = level
+                        resolutionLabelTextView.text = when (level) {
+                            0 -> "Risoluzione: Bassa (HD)"
+                            1 -> "Risoluzione: Media (Full HD)"
+                            2 -> "Risoluzione: Alta (Massima)"
+                            else -> "Risoluzione: Massima (RAW)"
+                        }
+                    }
+                    sendHttpResponse(output, "text/plain", "Risoluzione impostata a livello $level".toByteArray())
+                }
+                "/api/recognize_lego" -> {
+                    runOnUiThread {
+                        isPendingLegoRecognition = true
+                        takeHighResPhoto(null)
+                    }
+                    sendHttpResponse(output, "text/plain", "Riconoscimento Lego avviato".toByteArray())
+                }
+                "/api/status" -> {
+                    val json = JSONObject().apply {
+                        put("isMaster", isMaster)
+                        put("resolutionLevel", currentResolutionLevel)
+                        put("ip", getLocalIpAddress())
+                    }
+                    sendHttpResponse(output, "application/json", json.toString().toByteArray(Charsets.UTF_8))
+                }
+                "/api/photos/list" -> {
+                    val array = JSONArray()
+                    synchronized(masterCapturedPhotosList) {
+                        for (i in 0 until masterCapturedPhotosList.size) {
+                            val obj = JSONObject().apply {
+                                put("id", i)
+                                put("url", "/api/photos/full?id=$i")
+                            }
+                            array.put(obj)
+                        }
+                    }
+                    sendHttpResponse(output, "application/json", array.toString().toByteArray(Charsets.UTF_8))
+                }
+                "/api/photos/full" -> {
+                    val idStr = uri.getQueryParameter("id")
+                    val id = idStr?.toIntOrNull() ?: -1
+                    val bytes = synchronized(masterCapturedPhotosList) {
+                        if (id in 0 until masterCapturedPhotosList.size) {
+                            masterCapturedPhotosList[id]
+                        } else null
+                    }
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        sendHttpResponse(output, "image/jpeg", bytes)
+                    } else {
+                        sendHttpResponse(output, "text/plain", "Foto non trovata".toByteArray(), statusCode = 404)
+                    }
+                }
+                else -> {
+                    sendHttpResponse(output, "text/plain", "Endpoint non trovato".toByteArray(), statusCode = 404)
+                }
+            }
+        } catch (e: Exception) {
+            // Connessione chiusa o timeout client
+        } finally {
+            try { socket.close() } catch (e: Exception) {}
+        }
+    }
+
+    private fun sendHttpResponse(out: DataOutputStream, contentType: String, data: ByteArray, statusCode: Int = 200, cacheable: Boolean = true) {
+        val statusText = if (statusCode == 200) "OK" else if (statusCode == 404) "Not Found" else "Error"
+        val header = StringBuilder()
+        header.append("HTTP/1.1 $statusCode $statusText\r\n")
+        header.append("Content-Type: $contentType\r\n")
+        header.append("Content-Length: ${data.size}\r\n")
+        header.append("Access-Control-Allow-Origin: *\r\n")
+        if (!cacheable) {
+            header.append("Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n")
+        }
+        header.append("Connection: close\r\n\r\n")
+
+        val headerBytes = header.toString().toByteArray(Charsets.UTF_8)
+        out.write(headerBytes)
+        out.write(data)
+        out.flush()
+    }
+
+    private fun lastCapturedPhotoBytes(): ByteArray? {
+        val photo = lastCapturedPhoto ?: return null
+        val stream = ByteArrayOutputStream()
+        return if (photo.compress(Bitmap.CompressFormat.JPEG, 90, stream)) {
+            stream.toByteArray()
+        } else null
+    }
+
+    private fun setZoomProgress(progress: Int) {
+        val cam = camera ?: return
+        val zoomState = cam.cameraInfo.zoomState.value ?: return
+        val min = zoomState.minZoomRatio
+        val max = zoomState.maxZoomRatio
+        val ratio = min + (progress / 100f) * (max - min)
+        cam.cameraControl.setZoomRatio(ratio)
+        zoomLabelTextView.text = String.format(Locale.getDefault(), "Zoom: %.1fx", ratio)
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun toggleNextCamera() {
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
+        cameraProviderFuture.addListener({
+            try {
+                val provider = cameraProviderFuture.get()
+                val cameraInfos = provider.availableCameraInfos
+                if (cameraInfos.size > 1) {
+                    val manager = getSystemService(CAMERA_SERVICE) as CameraManager
+                    val allIds = manager.cameraIdList
+                    val currentId = try {
+                        camera?.cameraInfo?.let { Camera2CameraInfo.from(it).cameraId }
+                    } catch (e: Exception) { null }
+
+                    val nextId = if (currentId != null && allIds.contains(currentId)) {
+                        val index = allIds.indexOf(currentId)
+                        allIds[(index + 1) % allIds.size]
+                    } else {
+                        allIds.firstOrNull()
+                    }
+                    if (nextId != null) {
+                        switchCameraById(nextId)
+                    }
+                } else {
+                    currentCameraSelector = if (currentCameraSelector == CameraSelector.DEFAULT_BACK_CAMERA) {
+                        CameraSelector.DEFAULT_FRONT_CAMERA
+                    } else {
+                        CameraSelector.DEFAULT_BACK_CAMERA
+                    }
+                    if (isMaster) {
+                        startCameraOnMaster()
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("RemoteCamera", "Errore cambio fotocamera web", e)
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun getWebDashboardHtml(localIp: String): String {
+        return """
+            <!DOCTYPE html>
+            <html lang="it">
+            <head>
+                <meta charset="UTF-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                <title>Remote Camera - Controllo Web Master</title>
+                <style>
+                    * { box-sizing: border-box; margin: 0; padding: 0; }
+                    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background-color: #121212; color: #E0E0E0; display: flex; flex-direction: column; align-items: center; min-height: 100vh; padding: 16px; }
+                    header { width: 100%; max-width: 800px; text-align: center; margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid #333; }
+                    h1 { font-size: 1.5rem; color: #4CAF50; margin-bottom: 4px; }
+                    .subtitle { font-size: 0.85rem; color: #AAA; }
+                    .main-container { width: 100%; max-width: 800px; display: flex; flex-direction: column; gap: 16px; }
+                    .preview-card { background: #1E1E1E; border-radius: 12px; padding: 12px; text-align: center; border: 1px solid #333; box-shadow: 0 4px 12px rgba(0,0,0,0.5); }
+                    .preview-img { width: 100%; max-height: 480px; object-fit: contain; border-radius: 8px; background: #000; display: block; }
+                    .controls-card { background: #1E1E1E; border-radius: 12px; padding: 16px; border: 1px solid #333; display: flex; flex-direction: column; gap: 16px; }
+                    .btn-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
+                    button { background: #2A2A2A; color: #FFF; border: 1px solid #444; border-radius: 8px; padding: 12px; font-weight: 600; font-size: 0.9rem; cursor: pointer; transition: all 0.2s; display: flex; align-items: center; justify-content: center; gap: 8px; }
+                    button:hover { background: #3A3A3A; border-color: #4CAF50; }
+                    button:active { transform: scale(0.98); }
+                    button.btn-capture { background: #2E7D32; border-color: #4CAF50; }
+                    button.btn-capture:hover { background: #388E3C; }
+                    button.btn-stack { background: #1565C0; border-color: #2196F3; }
+                    button.btn-stack:hover { background: #1976D2; }
+                    button.btn-lego { background: #D84315; border-color: #FF5722; }
+                    button.btn-lego:hover { background: #E64A19; }
+                    .slider-group { display: flex; flex-direction: column; gap: 6px; background: #262626; padding: 10px; border-radius: 8px; }
+                    .slider-label { display: flex; justify-content: space-between; font-size: 0.85rem; color: #BBB; }
+                    input[type=range] { width: 100%; accent-color: #4CAF50; cursor: pointer; }
+                    .toggle-row { display: flex; justify-content: space-between; align-items: center; background: #262626; padding: 10px; border-radius: 8px; font-size: 0.9rem; }
+                    .status-box { background: #000; color: #00FF66; font-family: monospace; padding: 8px 12px; border-radius: 6px; font-size: 0.8rem; min-height: 36px; display: flex; align-items: center; }
+
+                    /* Galleria Foto Scattate */
+                    .gallery-card { background: #1E1E1E; border-radius: 12px; padding: 16px; border: 1px solid #333; display: flex; flex-direction: column; gap: 12px; }
+                    .gallery-title { font-size: 1rem; font-weight: 600; color: #4CAF50; display: flex; justify-content: space-between; align-items: center; }
+                    .gallery-count { font-size: 0.8rem; color: #AAA; }
+                    .gallery-scroll { display: flex; gap: 12px; overflow-x: auto; padding: 8px 4px 12px 4px; scrollbar-width: thin; scrollbar-color: #4CAF50 #222; }
+                    .gallery-item { position: relative; display: flex; flex-direction: column; align-items: center; cursor: pointer; flex-shrink: 0; }
+                    .gallery-thumb { width: 120px; height: 120px; object-fit: cover; border-radius: 8px; border: 2px solid #333; transition: transform 0.2s, border-color 0.2s, box-shadow 0.2s; background: #000; }
+                    .gallery-item:hover .gallery-thumb { transform: scale(1.05); border-color: #4CAF50; box-shadow: 0 4px 12px rgba(76, 175, 80, 0.4); }
+                    .gallery-badge { position: absolute; top: 6px; left: 6px; background: rgba(0, 0, 0, 0.8); color: #4CAF50; font-size: 0.75rem; font-weight: 700; padding: 2px 6px; border-radius: 4px; border: 1px solid #4CAF50; }
+
+                    /* Modal Fullscreen Overlay */
+                    .modal-overlay { display: none; position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(0, 0, 0, 0.94); z-index: 9999; justify-content: space-between; align-items: center; flex-direction: column; padding: 16px; backdrop-filter: blur(4px); }
+                    .modal-overlay.active { display: flex; }
+                    .modal-header { width: 100%; display: flex; justify-content: space-between; align-items: center; max-width: 1000px; padding: 4px 8px; }
+                    .modal-counter { font-size: 1.1rem; font-weight: 600; color: #4CAF50; }
+                    .modal-close { font-size: 2rem; color: #FFF; cursor: pointer; background: rgba(255,255,255,0.1); border-radius: 50%; width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; transition: background 0.2s; user-select: none; }
+                    .modal-close:hover { background: rgba(255,255,255,0.3); }
+                    .modal-body { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; max-width: 1100px; position: relative; gap: 12px; }
+                    .modal-nav-btn { background: rgba(255, 255, 255, 0.15); color: #FFF; border: 1px solid rgba(255, 255, 255, 0.3); font-size: 1.8rem; width: 48px; height: 48px; border-radius: 50%; cursor: pointer; display: flex; align-items: center; justify-content: center; transition: all 0.2s; user-select: none; z-index: 10000; flex-shrink: 0; }
+                    .modal-nav-btn:hover { background: #4CAF50; border-color: #4CAF50; transform: scale(1.1); }
+                    .modal-img-container { display: flex; justify-content: center; align-items: center; max-width: 85vw; max-height: 75vh; }
+                    .modal-img { max-width: 100%; max-height: 75vh; object-fit: contain; border-radius: 8px; box-shadow: 0 8px 32px rgba(0,0,0,0.9); border: 1px solid #333; }
+                    .modal-actions { margin-top: 8px; display: flex; gap: 12px; }
+                </style>
+            </head>
+            <body>
+                <header>
+                    <h1>📷 Remote Camera Master</h1>
+                    <div class="subtitle">Pannello di controllo fotocamera via Web (IP: $localIp:8080)</div>
+                </header>
+                <div class="main-container">
+                    <div class="preview-card">
+                        <img id="preview" class="preview-img" src="/frame" alt="Anteprima fotocamera" />
+                    </div>
+                    <div class="status-box" id="statusLog">Pronto per i comandi web</div>
+                    <div class="controls-card">
+                        <div class="btn-grid">
+                            <button class="btn-capture" onclick="sendCommand('/api/take_photo')">📸 Scatta Foto</button>
+                            <button class="btn-stack" onclick="sendCommand('/api/take_10_photos')">📸 10 Foto (Stack)</button>
+                            <button onclick="sendCommand('/api/switch_camera')">🔄 Cambia Camera</button>
+                            <button class="btn-lego" onclick="sendCommand('/api/recognize_lego')">🧩 Riconosci Lego</button>
+                        </div>
+                        <div class="slider-group">
+                            <div class="slider-label"><span>🔍 Zoom</span><span id="zoomVal">1.0x</span></div>
+                            <input type="range" id="zoomRange" min="0" max="100" value="0" onchange="sendVal('/api/set_zoom?value=', this.value); document.getElementById('zoomVal').innerText = (1 + this.value*0.09).toFixed(1)+'x';">
+                        </div>
+                        <div class="slider-group">
+                            <div class="slider-label"><span>🎯 Messa a Fuoco Manuale</span><span id="focusVal">0%</span></div>
+                            <input type="range" id="focusRange" min="0" max="100" value="0" onchange="sendVal('/api/set_focus?value=', this.value); document.getElementById('focusVal').innerText = this.value+'%';">
+                        </div>
+                        <div class="toggle-row">
+                            <span>🎯 Messa a Fuoco Automatica (AF)</span>
+                            <input type="checkbox" id="afCheck" checked style="width:20px;height:20px;accent-color:#4CAF50;" onchange="sendVal('/api/set_af?enabled=', this.checked);">
+                        </div>
+                        <div class="slider-group">
+                            <div class="slider-label"><span>📐 Risoluzione</span><span id="resVal">Media (Full HD)</span></div>
+                            <input type="range" id="resRange" min="0" max="3" value="1" onchange="updateResLabel(this.value); sendVal('/api/set_resolution?level=', this.value);">
+                        </div>
+                    </div>
+                    <div class="gallery-card">
+                        <div class="gallery-title">
+                            <span>🖼️ Foto Scattate (<span id="photoCount">0</span>)</span>
+                            <span class="gallery-count">Clicca per visualizzare a schermo intero</span>
+                        </div>
+                        <div class="gallery-scroll" id="galleryContainer">
+                            <div style="color:#888; font-size:0.85rem; padding:12px;">Nessuna foto scattata in questa sessione</div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Modal Fullscreen Overlay -->
+                <div id="modalOverlay" class="modal-overlay" onclick="closeModal()">
+                    <div class="modal-header" onclick="event.stopPropagation();">
+                        <span class="modal-counter" id="modalCounter">Foto 1 di 1</span>
+                        <span class="modal-close" onclick="closeModal()">&times;</span>
+                    </div>
+                    <div class="modal-body" onclick="event.stopPropagation();">
+                        <button class="modal-nav-btn" onclick="prevPhoto()" title="Foto precedente (Freccia Sinistra)">❮</button>
+                        <div class="modal-img-container">
+                            <img id="modalImg" class="modal-img" src="" alt="Foto Pieno Schermo" />
+                        </div>
+                        <button class="modal-nav-btn" onclick="nextPhoto()" title="Foto successiva (Freccia Destra)">❯</button>
+                    </div>
+                    <div class="modal-actions" onclick="event.stopPropagation();">
+                        <button onclick="downloadCurrentPhoto()">💾 Scarica Foto</button>
+                        <button onclick="toggleFullscreen()">⛶ Schermo Intero</button>
+                        <button onclick="closeModal()">✖ Chiudi</button>
+                    </div>
+                </div>
+
+                <script>
+                    const resNames = ["Bassa (HD)", "Media (Full HD)", "Alta (Massima)", "Massima (RAW)"];
+                    function updateResLabel(val) {
+                        document.getElementById('resVal').innerText = resNames[val] || "Sconosciuta";
+                    }
+                    function logMsg(msg) {
+                        document.getElementById('statusLog').innerText = "[" + new Date().toLocaleTimeString() + "] " + msg;
+                    }
+                    function sendCommand(endpoint) {
+                        logMsg("Invio comando: " + endpoint + "...");
+                        fetch(endpoint, { method: 'POST' })
+                            .then(r => r.text())
+                            .then(txt => {
+                                logMsg(txt);
+                                setTimeout(refreshGallery, 800);
+                            })
+                            .catch(err => { logMsg("Errore: " + err); });
+                    }
+                    function sendVal(endpoint, val) {
+                        sendCommand(endpoint + val);
+                    }
+
+                    let currentPhotos = [];
+                    let currentModalIndex = -1;
+                    let lastPhotoCount = -1;
+
+                    function refreshGallery() {
+                        fetch('/api/photos/list')
+                            .then(r => r.json())
+                            .then(list => {
+                                currentPhotos = list;
+                                document.getElementById('photoCount').innerText = list.length;
+                                if (list.length === lastPhotoCount) return;
+                                lastPhotoCount = list.length;
+                                const container = document.getElementById('galleryContainer');
+                                if (list.length === 0) {
+                                    container.innerHTML = '<div style="color:#888; font-size:0.85rem; padding:12px;">Nessuna foto scattata in questa sessione</div>';
+                                    return;
+                                }
+                                container.innerHTML = '';
+                                for (let i = 0; i < list.length; i++) {
+                                    const item = list[i];
+                                    const wrapper = document.createElement('div');
+                                    wrapper.className = 'gallery-item';
+                                    wrapper.onclick = (function(idx) { return function() { openModal(idx); }; })(i);
+
+                                    const img = document.createElement('img');
+                                    img.className = 'gallery-thumb';
+                                    img.src = item.url;
+                                    img.alt = 'Foto #' + (i + 1);
+
+                                    const badge = document.createElement('div');
+                                    badge.className = 'gallery-badge';
+                                    badge.innerText = '#' + (i + 1);
+
+                                    wrapper.appendChild(img);
+                                    wrapper.appendChild(badge);
+                                    container.appendChild(wrapper);
+                                }
+                            })
+                            .catch(err => console.error("Errore galleria:", err));
+                    }
+
+                    function openModal(index) {
+                        if (!currentPhotos || currentPhotos.length === 0) return;
+                        if (index < 0) index = 0;
+                        if (index >= currentPhotos.length) index = currentPhotos.length - 1;
+
+                        currentModalIndex = index;
+                        const photo = currentPhotos[index];
+                        document.getElementById('modalImg').src = photo.url;
+                        document.getElementById('modalCounter').innerText = "Foto " + (index + 1) + " di " + currentPhotos.length;
+                        document.getElementById('modalOverlay').classList.add('active');
+                    }
+
+                    function closeModal() {
+                        document.getElementById('modalOverlay').classList.remove('active');
+                        document.getElementById('modalImg').src = "";
+                        currentModalIndex = -1;
+                    }
+
+                    function prevPhoto() {
+                        if (!currentPhotos || currentPhotos.length === 0) return;
+                        let newIdx = currentModalIndex - 1;
+                        if (newIdx < 0) newIdx = currentPhotos.length - 1;
+                        openModal(newIdx);
+                    }
+
+                    function nextPhoto() {
+                        if (!currentPhotos || currentPhotos.length === 0) return;
+                        let newIdx = currentModalIndex + 1;
+                        if (newIdx >= currentPhotos.length) newIdx = 0;
+                        openModal(newIdx);
+                    }
+
+                    function downloadCurrentPhoto() {
+                        if (currentModalIndex < 0 || !currentPhotos[currentModalIndex]) return;
+                        const url = currentPhotos[currentModalIndex].url;
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = 'RemoteCamera_Foto_' + (currentModalIndex + 1) + '_' + new Date().getTime() + '.jpg';
+                        document.body.appendChild(a);
+                        a.click();
+                        document.body.removeChild(a);
+                    }
+
+                    function toggleFullscreen() {
+                        const overlay = document.getElementById('modalOverlay');
+                        if (!document.fullscreenElement) {
+                            if (overlay.requestFullscreen) overlay.requestFullscreen();
+                            else if (overlay.webkitRequestFullscreen) overlay.webkitRequestFullscreen();
+                        } else {
+                            if (document.exitFullscreen) document.exitFullscreen();
+                        }
+                    }
+
+                    document.addEventListener('keydown', function(e) {
+                        if (!document.getElementById('modalOverlay').classList.contains('active')) return;
+                        if (e.key === 'Escape') closeModal();
+                        if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') prevPhoto();
+                        if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') nextPhoto();
+                    });
+
+                    let touchStartX = 0;
+                    let touchEndX = 0;
+                    const modalImgEl = document.getElementById('modalImg');
+                    modalImgEl.addEventListener('touchstart', function(e) {
+                        touchStartX = e.changedTouches[0].screenX;
+                    }, false);
+                    modalImgEl.addEventListener('touchend', function(e) {
+                        touchEndX = e.changedTouches[0].screenX;
+                        if (touchEndX < touchStartX - 40) nextPhoto();
+                        if (touchEndX > touchStartX + 40) prevPhoto();
+                    }, false);
+
+                    setInterval(() => {
+                        const img = document.getElementById('preview');
+                        img.src = "/frame?t=" + new Date().getTime();
+                    }, 300);
+
+                    setInterval(refreshGallery, 2000);
+                    refreshGallery();
+                </script>
+            </body>
+            </html>
+        """.trimIndent()
+    }
+
     private fun startServer() {
         thread {
             try {
-                val ss = try { ServerSocket(FIXED_PORT) } catch (e: Exception) { ServerSocket(0) }
+                val ss = try {
+                    ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(FIXED_PORT))
+                    }
+                } catch (e: Exception) {
+                    ServerSocket(0)
+                }
                 serverSocket = ss
                 localPort = ss.localPort
                 runOnUiThread {
                     registerService(localPort)
                     discoverServices()
                 }
-                while (isReconnecting) {
-                    val client = ss.accept()
-                    handleConnection(client, true)
+                while (isReconnecting && !ss.isClosed) {
+                    try {
+                        val client = ss.accept()
+                        handleConnection(client, true)
+                    } catch (e: java.net.SocketException) {
+                        if (ss.isClosed || !isReconnecting) {
+                            break
+                        } else {
+                            Log.e("RemoteCamera", "Socket error in server", e)
+                        }
+                    }
                 }
-            } catch (e: Exception) { Log.e("RemoteCamera", "Server error", e) }
+            } catch (e: Exception) {
+                if (serverSocket?.isClosed == true || !isReconnecting || e is java.net.SocketException) {
+                    // Normal closure/shutdown
+                } else {
+                    Log.e("RemoteCamera", "Server error", e)
+                }
+            }
         }
     }
 
@@ -1993,7 +2900,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         try {
-            val out = DataOutputStream(socket.getOutputStream())
+            socket.tcpNoDelay = true
+            socket.sendBufferSize = 512 * 1024
+            socket.receiveBufferSize = 512 * 1024
+
+            val out = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 64 * 1024))
             val peer = PeerConnection(socket, out, remoteIp)
             connectedPeers[remoteIp] = peer
 
@@ -2015,14 +2926,14 @@ class MainActivity : AppCompatActivity() {
                 readLoop(peer)
             }
         } catch (e: Exception) {
-            Log.e("RemoteCamera", "Errore handshake con $remoteIp: ${e.message}")
+            Log.e("RemoteCamera", "Errore handshake con $remoteIp: ${e.message}", e)
             try { socket.close() } catch (ex: Exception) {}
         }
     }
 
     private fun readLoop(peer: PeerConnection) {
         try {
-            val inputStream = DataInputStream(peer.socket.getInputStream())
+            val inputStream = DataInputStream(BufferedInputStream(peer.socket.getInputStream(), 64 * 1024))
             while (peer.isAlive && !peer.socket.isClosed && isReconnecting) {
                 val type = inputStream.readByte().toInt()
                 val length = inputStream.readInt()
@@ -2053,22 +2964,30 @@ class MainActivity : AppCompatActivity() {
                     }
                     3 -> {
                         // Foto ad alta risoluzione ricevuta dall'altro smartphone
-                        val bitmap = BitmapFactory.decodeByteArray(payload, 0, payload.size)
-                        if (bitmap != null) {
-                            lastCapturedPhoto = bitmap
-                            saveImage(bitmap)
-                            runOnUiThread {
-                                remoteImageView.setImageBitmap(bitmap)
-                                remoteImageView.visibility = View.VISIBLE
-                                cameraContainer.visibility = View.VISIBLE
-                                editPhotoButton.visibility = View.VISIBLE
-                                recognizeLegoButton.visibility = View.VISIBLE
+                        if (payload.isNotEmpty()) {
+                            networkExecutor.execute {
+                                saveImageBytes(payload)
+                                val bitmap = BitmapFactory.decodeByteArray(payload, 0, payload.size)
+                                if (bitmap != null) {
+                                    lastCapturedPhoto = bitmap
+                                    runOnUiThread {
+                                        remoteImageView.setImageBitmap(bitmap)
+                                        remoteImageView.visibility = View.VISIBLE
+                                        cameraContainer.visibility = View.VISIBLE
+                                        editPhotoButton.visibility = View.VISIBLE
+                                        recognizeLegoButton.visibility = View.VISIBLE
 
-                                if (isPendingLegoRecognition) {
-                                    isPendingLegoRecognition = false
-                                    recognizeLegoPart()
+                                        if (isPendingLegoRecognition) {
+                                            isPendingLegoRecognition = false
+                                            recognizeLegoPart()
+                                        }
+                                    }
+                                } else {
+                                    Log.e("RemoteCamera", "Impossibile decodificare bitmap per visualizzazione")
                                 }
                             }
+                        } else {
+                            Log.e("RemoteCamera", "Payload foto ricevuto vuoto (0 byte)")
                         }
                     }
                     4 -> {
@@ -2097,7 +3016,11 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         } catch (e: Exception) {
-            Log.d("RemoteCamera", "Connessione chiusa con ${peer.remoteIp}")
+            if (isReconnecting && peer.isAlive) {
+                Log.e("RemoteCamera", "Connessione interrotta con ${peer.remoteIp}: ${e.javaClass.simpleName} - ${e.message}")
+            } else {
+                Log.d("RemoteCamera", "Connessione chiusa con ${peer.remoteIp}")
+            }
         } finally {
             disconnectPeer(peer.remoteIp)
         }
@@ -2174,6 +3097,15 @@ class MainActivity : AppCompatActivity() {
             if (isMaster) {
                 val level = message.substringAfter("CMD_SET_RESOLUTION:").toIntOrNull() ?: 1
                 currentResolutionLevel = level
+                runOnUiThread {
+                    resolutionSeekBar.progress = level
+                    resolutionLabelTextView.text = when (level) {
+                        0 -> "Risoluzione: Bassa (HD)"
+                        1 -> "Risoluzione: Media (Full HD)"
+                        2 -> "Risoluzione: Alta (Massima)"
+                        else -> "Risoluzione: Massima (RAW)"
+                    }
+                }
             }
 
         } else if (message.startsWith("CMD_SET_ZOOM:")) {
@@ -2251,6 +3183,12 @@ class MainActivity : AppCompatActivity() {
         } else if (message == "CMD_TAKE_PHOTO") {
             if (isMaster) {
                 takeHighResPhoto(peer)
+            }
+
+        } else if (message == "CMD_TAKE_10_PHOTOS") {
+            if (isMaster) {
+                enableAutofocus(false)
+                takeSequentialPhotos(peer, 10, 0, mutableListOf())
             }
 
         } else if (message == "CMD_AF_ON") {
@@ -2582,6 +3520,7 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread { cameraProvider?.unbindAll() }
                 unregisterService()
                 stopDiscovery()
+                stopMasterWebServer()
                 synchronized(connectedPeers) {
                     for (peer in connectedPeers.values) {
                         try { peer.socket.close() } catch (e: Exception) {}
@@ -2667,8 +3606,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        if (!isClosingApp) {
+        if (isFinishing) {
             cleanupAndExit(broadcast = true)
+        } else {
+            isReconnecting = false
+            try {
+                cameraExecutor.shutdownNow()
+                networkExecutor.shutdownNow()
+                runOnUiThread { cameraProvider?.unbindAll() }
+                unregisterService()
+                stopDiscovery()
+                serverSocket?.close()
+            } catch (e: Exception) {}
         }
         super.onDestroy()
     }

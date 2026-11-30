@@ -175,7 +175,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:max="2"
+                android:max="3"
                 android:progress="1" />
         </LinearLayout>
 
@@ -252,6 +252,20 @@
             android:scaleType="centerInside"
             android:padding="12dp"
             android:contentDescription="Scatta Foto"
+            android:visibility="gone"
+            app:tint="#FFFFFF" />
+
+        <!-- Scatta 10 foto focus (Verde) -->
+        <ImageButton
+            android:id="@+id/greenCaptureButton"
+            android:layout_width="64dp"
+            android:layout_height="64dp"
+            android:layout_marginEnd="12dp"
+            android:background="@drawable/circle_green_button_background"
+            android:src="@android:drawable/ic_menu_camera"
+            android:scaleType="centerInside"
+            android:padding="12dp"
+            android:contentDescription="Scatta 10 foto focus"
             android:visibility="gone"
             app:tint="#FFFFFF" />
 

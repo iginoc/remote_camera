@@ -255,20 +255,6 @@
             android:visibility="gone"
             app:tint="#FFFFFF" />
 
-        <!-- Scatta 10 foto focus (Verde) -->
-        <ImageButton
-            android:id="@+id/greenCaptureButton"
-            android:layout_width="64dp"
-            android:layout_height="64dp"
-            android:layout_marginEnd="12dp"
-            android:background="@drawable/circle_green_button_background"
-            android:src="@android:drawable/ic_menu_camera"
-            android:scaleType="centerInside"
-            android:padding="12dp"
-            android:contentDescription="Scatta 10 foto focus"
-            android:visibility="gone"
-            app:tint="#FFFFFF" />
-
         <!-- Modifica Foto -->
         <ImageButton
             android:id="@+id/editPhotoButton"
@@ -283,19 +269,7 @@
             android:visibility="gone"
             app:tint="#FFFFFF" />
 
-        <!-- Riconosci Lego (Brickognize & Rebrickable) -->
-        <ImageButton
-            android:id="@+id/recognizeLegoButton"
-            android:layout_width="54dp"
-            android:layout_height="54dp"
-            android:layout_marginEnd="12dp"
-            android:background="@drawable/circle_button_background"
-            android:src="@android:drawable/ic_menu_search"
-            android:scaleType="centerInside"
-            android:padding="12dp"
-            android:contentDescription="Riconosci Lego"
-            android:visibility="gone"
-            app:tint="#FFFFFF" />
+
 
         <!-- Carica Foto -->
         <ImageButton

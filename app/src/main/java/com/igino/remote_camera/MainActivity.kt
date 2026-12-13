@@ -11,10 +11,15 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.media.ExifInterface
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import android.net.Uri
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
@@ -43,6 +48,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import com.google.android.material.bottomsheet.BottomSheetDialog
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
@@ -96,10 +102,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var becomeMasterButton: Button
     private lateinit var scanButton: ImageButton
     private lateinit var editPhotoButton: ImageButton
-    private lateinit var recognizeLegoButton: ImageButton
     private lateinit var loadPhotoButton: ImageButton
     private lateinit var captureButton: ImageButton
-    private lateinit var greenCaptureButton: ImageButton
     private lateinit var switchCameraButton: ImageButton
     private lateinit var settingsButton: ImageButton
     private lateinit var closeButton: ImageButton
@@ -233,7 +237,6 @@ class MainActivity : AppCompatActivity() {
                 remoteImageView.setImageBitmap(bitmap)
                 remoteImageView.visibility = View.VISIBLE
                 editPhotoButton.visibility = View.VISIBLE
-                recognizeLegoButton.visibility = View.VISIBLE
             }
         }
     }
@@ -298,10 +301,8 @@ class MainActivity : AppCompatActivity() {
             becomeMasterButton = findViewById(R.id.becomeMasterButton)
             scanButton = findViewById(R.id.scanButton)
             editPhotoButton = findViewById(R.id.editPhotoButton)
-            recognizeLegoButton = findViewById(R.id.recognizeLegoButton)
             loadPhotoButton = findViewById(R.id.loadPhotoButton)
             captureButton = findViewById(R.id.captureButton)
-            greenCaptureButton = findViewById(R.id.greenCaptureButton)
             switchCameraButton = findViewById(R.id.switchCameraButton)
             settingsButton = findViewById(R.id.settingsButton)
             closeButton = findViewById(R.id.closeButton)
@@ -479,16 +480,6 @@ class MainActivity : AppCompatActivity() {
                 showSettingsDialog()
             }
 
-            recognizeLegoButton.setOnClickListener {
-                if (isMaster) {
-                    isPendingLegoRecognition = true
-                    takeHighResPhoto(null)
-                } else {
-                    isPendingLegoRecognition = true
-                    sendControlMessageToMaster("CMD_RECOGNISE_LEGO")
-                }
-            }
-
             editPhotoButton.setOnClickListener {
                 if (lastCapturedPhoto != null) {
                     isEditingLocally = true
@@ -531,18 +522,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             captureButton.setOnClickListener {
-                captureRemoteImage()
-            }
-
-            greenCaptureButton.setOnClickListener {
-                enableAutofocus(false)
-                autofocusSwitch.isChecked = false
-                if (isMaster) {
-                    takeSequentialPhotos(null, 10, 0, mutableListOf())
-                } else {
-                    statusTextView.text = "Richiesta 10 foto in sequenza al Master..."
-                    sendControlMessageToMaster("CMD_TAKE_10_PHOTOS")
-                }
+                showCaptureModeBottomSheet()
             }
 
             closeButton.setOnClickListener {
@@ -608,9 +588,7 @@ class MainActivity : AppCompatActivity() {
             localPreviewView.visibility = View.VISIBLE
             bottomActionsBar.visibility = View.VISIBLE
             captureButton.visibility = View.VISIBLE
-            greenCaptureButton.visibility = View.VISIBLE
             editPhotoButton.visibility = if (lastCapturedPhoto != null) View.VISIBLE else View.GONE
-            recognizeLegoButton.visibility = View.VISIBLE
             loadPhotoButton.visibility = View.VISIBLE
             focusControlLayout.visibility = View.VISIBLE
 
@@ -623,7 +601,6 @@ class MainActivity : AppCompatActivity() {
             scanButton.visibility = View.VISIBLE
             loadPhotoButton.visibility = View.VISIBLE
             editPhotoButton.visibility = if (lastCapturedPhoto != null) View.VISIBLE else View.GONE
-            recognizeLegoButton.visibility = View.VISIBLE
 
             updateCameraBoxUI()
         }
@@ -636,8 +613,6 @@ class MainActivity : AppCompatActivity() {
             remoteImageView.visibility = View.GONE
             bottomActionsBar.visibility = View.VISIBLE
             captureButton.visibility = View.VISIBLE
-            greenCaptureButton.visibility = View.VISIBLE
-            recognizeLegoButton.visibility = View.VISIBLE
             loadPhotoButton.visibility = View.VISIBLE
             focusControlLayout.visibility = View.VISIBLE
             return
@@ -651,7 +626,6 @@ class MainActivity : AppCompatActivity() {
             remoteImageView.visibility = View.VISIBLE
             localPreviewView.visibility = View.GONE
             captureButton.visibility = View.VISIBLE
-            greenCaptureButton.visibility = View.VISIBLE
             focusControlLayout.visibility = View.VISIBLE
 
             sendControlMessageToMaster("CMD_START_STREAM")
@@ -660,7 +634,6 @@ class MainActivity : AppCompatActivity() {
             cameraContainer.visibility = View.GONE
             remoteImageView.visibility = View.GONE
             captureButton.visibility = View.GONE
-            greenCaptureButton.visibility = View.GONE
             focusControlLayout.visibility = View.GONE
 
             sendControlMessageToMaster("CMD_STOP_STREAM")
@@ -1933,7 +1906,7 @@ class MainActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun scaleBitmapMaxDimension(bmp: Bitmap, maxDim: Int): Bitmap {
+    private fun scaleBitmapMaxDimension(bmp: Bitmap, maxDim: Int, recycleOriginal: Boolean = true): Bitmap {
         val w = bmp.width
         val h = bmp.height
         if (w <= 0 || h <= 0) return bmp
@@ -1942,7 +1915,9 @@ class MainActivity : AppCompatActivity() {
         val newW = (w * scale).toInt().coerceAtLeast(1)
         val newH = (h * scale).toInt().coerceAtLeast(1)
         val scaled = Bitmap.createScaledBitmap(bmp, newW, newH, true)
-        if (scaled !== bmp) bmp.recycle()
+        if (recycleOriginal && scaled !== bmp && !bmp.isRecycled) {
+            bmp.recycle()
+        }
         return scaled
     }
 
@@ -1953,16 +1928,199 @@ class MainActivity : AppCompatActivity() {
         val canvas = Canvas(opaqueBmp)
         canvas.drawColor(Color.WHITE)
         canvas.drawBitmap(bmp, 0f, 0f, null)
-        if (opaqueBmp !== bmp) {
+        if (opaqueBmp !== bmp && !bmp.isRecycled) {
             bmp.recycle()
         }
         return opaqueBmp
+    }
+
+    private fun injectExifMetadata(
+        bytes: ByteArray,
+        modeName: String,
+        resLevel: Int = 1,
+        isAf: Boolean = true,
+        focusProgress: Int = 0,
+        zoomProgress: Int = 0,
+        extraComment: String = ""
+    ): ByteArray {
+        if (bytes.isEmpty()) return bytes
+        return try {
+            val tempFile = File.createTempFile("exif_temp_", ".jpg", cacheDir)
+            tempFile.writeBytes(bytes)
+
+            val exif = ExifInterface(tempFile.absolutePath)
+            val nowStr = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date())
+
+            exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
+            exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
+            exif.setAttribute(ExifInterface.TAG_DATETIME, nowStr)
+            exif.setAttribute(ExifInterface.TAG_SOFTWARE, "RemoteCamera App")
+            exif.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, "RemoteCamera - $modeName")
+
+            val commentJson = JSONObject().apply {
+                put("Tipo Scatto", modeName)
+                put("Modello Dispositivo", "${Build.MANUFACTURER.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString() }} ${Build.MODEL}")
+                put("Livello Risoluzione", when (resLevel) {
+                    0 -> "Bassa (HD 1280)"
+                    1 -> "Media (Full HD 1920)"
+                    2 -> "Alta (Massima)"
+                    else -> "Massima (RAW)"
+                })
+                put("Zoom", String.format(Locale.US, "%.1fx", 1 + zoomProgress * 0.09f))
+                if (extraComment.isNotEmpty()) {
+                    put("Note", extraComment)
+                } else if (modeName.contains("Stacking", ignoreCase = true)) {
+                    put("Intervallo Messa a Fuoco", "Sequenziale Manuale (0% -> 100%)")
+                    put("Numero Foto Fusionate", "10 Foto")
+                } else {
+                    put("Messa a Fuoco", if (isAf) "Automatica (AF)" else "Manuale ($focusProgress%)")
+                }
+                put("Data e Ora", SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ITALY).format(Date()))
+            }
+            exif.setAttribute(ExifInterface.TAG_USER_COMMENT, commentJson.toString())
+            exif.saveAttributes()
+
+            val resultBytes = tempFile.readBytes()
+            tempFile.delete()
+            resultBytes
+        } catch (e: Exception) {
+            Log.e("RemoteCamera", "Errore inserimento EXIF: ${e.message}", e)
+            bytes
+        }
+    }
+
+    private fun readExifMetadata(bytes: ByteArray): JSONObject {
+        val json = JSONObject()
+        if (bytes.isEmpty()) return json
+
+        val tagsMap = LinkedHashMap<String, String>()
+
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        val width = options.outWidth
+        val height = options.outHeight
+        val sizeKb = bytes.size / 1024
+        val sizeStr = if (sizeKb > 1024) String.format(Locale.US, "%.2f MB", sizeKb / 1024f) else "$sizeKb KB"
+
+        if (width > 0 && height > 0) {
+            tagsMap["Risoluzione"] = "${width} x ${height} px"
+        }
+        tagsMap["Dimensione File"] = sizeStr
+
+        try {
+            val tempFile = File.createTempFile("exif_read_", ".jpg", cacheDir)
+            tempFile.writeBytes(bytes)
+            val exif = ExifInterface(tempFile.absolutePath)
+
+            fun addIfPresent(exifTag: String, label: String) {
+                val valStr = exif.getAttribute(exifTag)
+                if (!valStr.isNullOrBlank() && valStr != "0") {
+                    tagsMap[label] = valStr
+                }
+            }
+
+            addIfPresent(ExifInterface.TAG_MAKE, "Produttore")
+            addIfPresent(ExifInterface.TAG_MODEL, "Modello Fotocamera")
+            addIfPresent(ExifInterface.TAG_DATETIME, "Data / Ora EXIF")
+            addIfPresent(ExifInterface.TAG_IMAGE_DESCRIPTION, "Descrizione")
+            addIfPresent(ExifInterface.TAG_SOFTWARE, "Software")
+            addIfPresent(ExifInterface.TAG_ISO_SPEED_RATINGS, "ISO")
+            addIfPresent(ExifInterface.TAG_EXPOSURE_TIME, "Esposizione")
+            addIfPresent(ExifInterface.TAG_F_NUMBER, "Apertura F")
+            addIfPresent(ExifInterface.TAG_FOCAL_LENGTH, "Focale")
+
+            val userComment = exif.getAttribute(ExifInterface.TAG_USER_COMMENT)
+            if (!userComment.isNullOrBlank()) {
+                try {
+                    val commentObj = JSONObject(userComment)
+                    val keys = commentObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        tagsMap[k] = commentObj.optString(k)
+                    }
+                } catch (e: Exception) {
+                    tagsMap["Commento Tag"] = userComment
+                }
+            }
+
+            tempFile.delete()
+        } catch (e: Exception) {
+            Log.e("RemoteCamera", "Errore lettura EXIF: ${e.message}")
+        }
+
+        val tagsObj = JSONObject()
+        for ((k, v) in tagsMap) {
+            tagsObj.put(k, v)
+        }
+        json.put("width", width)
+        json.put("height", height)
+        json.put("size", sizeStr)
+        json.put("tags", tagsObj)
+
+        return json
+    }
+
+    private fun showCaptureModeBottomSheet() {
+        val dialog = BottomSheetDialog(this)
+        val view = layoutInflater.inflate(R.layout.dialog_capture_modes, null)
+
+        val optionSingleShot = view.findViewById<View>(R.id.optionSingleShot)
+        val optionFocusStacking = view.findViewById<View>(R.id.optionFocusStacking)
+        val optionRecognizeLego = view.findViewById<View>(R.id.optionRecognizeLego)
+        val cancelButton = view.findViewById<View>(R.id.cancelBottomSheetButton)
+
+        optionSingleShot.setOnClickListener {
+            dialog.dismiss()
+            if (isMaster) {
+                takeHighResPhoto(null)
+            } else {
+                captureRemoteImage()
+            }
+        }
+
+        optionFocusStacking.setOnClickListener {
+            dialog.dismiss()
+            enableAutofocus(false)
+            autofocusSwitch.isChecked = false
+            if (isMaster) {
+                takeSequentialPhotos(null, 10, 0, mutableListOf())
+            } else {
+                statusTextView.text = "Richiesta 10 foto in sequenza al Master..."
+                sendControlMessageToMaster("CMD_TAKE_10_PHOTOS")
+            }
+        }
+
+        optionRecognizeLego.setOnClickListener {
+            dialog.dismiss()
+            if (isMaster) {
+                isPendingLegoRecognition = true
+                takeHighResPhoto(null)
+            } else {
+                isPendingLegoRecognition = true
+                sendControlMessageToMaster("CMD_RECOGNISE_LEGO")
+            }
+        }
+
+        cancelButton.setOnClickListener {
+            dialog.dismiss()
+        }
+
+        dialog.setContentView(view)
+        dialog.setOnShowListener {
+            dialog.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)?.setBackgroundColor(Color.TRANSPARENT)
+        }
+        dialog.show()
     }
 
     private fun takeHighResPhoto(requesterPeer: PeerConnection?) {
         val capture = activeImageCapture ?: return
         val wasStreaming = isStreamingRequested
         isStreamingRequested = false // Pausa temporanea dello streaming video per liberare banda sulla socket
+
+        val resLevel = currentResolutionLevel
+        val isAf = autofocusSwitch.isChecked
+        val focusProgress = focusSeekBar.progress
+        val zoomProgress = zoomSeekBar.progress
 
         capture.takePicture(cameraExecutor, object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
@@ -1997,6 +2155,8 @@ class MainActivity : AppCompatActivity() {
                         dummyBmp.recycle()
                     }
 
+                    photoBytes = injectExifMetadata(photoBytes, "Scatto Singolo", resLevel, isAf, focusProgress, zoomProgress)
+
                     // Salva la foto locale sul Master e mostrala
                     saveImageBytes(photoBytes)
                     lastCapturedPhoto = opaqueBitmap
@@ -2009,7 +2169,6 @@ class MainActivity : AppCompatActivity() {
                         bottomActionsBar.visibility = View.VISIBLE
                         scanButton.visibility = View.VISIBLE
                         editPhotoButton.visibility = View.VISIBLE
-                        recognizeLegoButton.visibility = View.VISIBLE
                         loadPhotoButton.visibility = View.VISIBLE
 
                         if (isPendingLegoRecognition) {
@@ -2037,7 +2196,7 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     image.close()
-                    bitmap.recycle()
+                    if (!bitmap.isRecycled) bitmap.recycle()
                 } catch (e: Exception) {
                     Log.e("RemoteCamera", "Errore elaborazione foto scattata: ${e.message}", e)
                 } finally {
@@ -2064,40 +2223,47 @@ class MainActivity : AppCompatActivity() {
 
     private fun stackFocusBitmaps(bitmaps: List<Bitmap>): Bitmap? {
         if (bitmaps.isEmpty()) return null
-        
-        // Scale down bitmaps for focus stacking analysis to prevent OutOfMemoryError (max dimension 1024)
-        val processedBitmaps = mutableListOf<Bitmap>()
-        val scaledBitmapsToRecycle = mutableListOf<Bitmap>()
-        
+        val targetW = bitmaps[0].width
+        val targetH = bitmaps[0].height
+        if (targetW <= 0 || targetH <= 0) return null
+
+        // Prepara versioni a dimensione ridotta (max 1024px) per la sola analisi di nitidezza in RAM
+        val anaBitmaps = mutableListOf<Bitmap>()
+        val tempBitmapsToRecycle = mutableListOf<Bitmap>()
+
         for (bmp in bitmaps) {
-            val scaled = if (bmp.width > 1024 || bmp.height > 1024) {
-                val s = scaleBitmapMaxDimension(bmp, 1024)
-                scaledBitmapsToRecycle.add(s)
-                s
+            if (bmp.isRecycled) return null
+            if (bmp.width > 1024 || bmp.height > 1024) {
+                val scaled = scaleBitmapMaxDimension(bmp, 1024, recycleOriginal = false)
+                anaBitmaps.add(scaled)
+                tempBitmapsToRecycle.add(scaled)
             } else {
-                bmp
+                anaBitmaps.add(bmp)
             }
-            processedBitmaps.add(scaled)
         }
 
         try {
-            val width = processedBitmaps[0].width
-            val height = processedBitmaps[0].height
+            val anaW = anaBitmaps[0].width
+            val anaH = anaBitmaps[0].height
+            val n = anaBitmaps.size
 
-            val validBitmaps = processedBitmaps.filter { it.width == width && it.height == height }
-            if (validBitmaps.isEmpty()) return null
+            val validIndices = (0 until n).filter { anaBitmaps[it].width == anaW && anaBitmaps[it].height == anaH }
+            if (validIndices.isEmpty()) return null
 
-            val n = validBitmaps.size
-            val pixelsList = Array(n) { i ->
-                val bmp = validBitmaps[i]
-                val pixels = IntArray(width * height)
-                bmp.getPixels(pixels, 0, width, 0, 0, width, height)
-                pixels
-            }
+            val anaBlockSize = 16
+            val blocksX = (anaW + anaBlockSize - 1) / anaBlockSize
+            val blocksY = (anaH + anaBlockSize - 1) / anaBlockSize
+            val numBlocks = blocksX * blocksY
 
-            val grayList = Array(n) { i ->
-                val pixels = pixelsList[i]
-                val gray = FloatArray(width * height)
+            val sharpnessSums = Array(n) { FloatArray(numBlocks) }
+
+            // Calcolo Laplaciano sui blocchi dell'immagine ridotta per individuare la foto più nitida in ogni punto
+            for (i in validIndices) {
+                val bmp = anaBitmaps[i]
+                val pixels = IntArray(anaW * anaH)
+                bmp.getPixels(pixels, 0, anaW, 0, 0, anaW, anaH)
+
+                val gray = FloatArray(anaW * anaH)
                 for (idx in pixels.indices) {
                     val p = pixels[idx]
                     val r = (p shr 16) and 0xff
@@ -2105,82 +2271,86 @@ class MainActivity : AppCompatActivity() {
                     val b = p and 0xff
                     gray[idx] = 0.299f * r + 0.587f * g + 0.114f * b
                 }
-                gray
-            }
 
-            val sharpnessList = Array(n) { i ->
-                val gray = grayList[i]
-                val sharpness = FloatArray(width * height)
-                for (y in 1 until height - 1) {
-                    val rowOffset = y * width
-                    for (x in 1 until width - 1) {
-                        val idx = rowOffset + x
+                for (y in 1 until anaH - 1) {
+                    val rowOff = y * anaW
+                    val by = y / anaBlockSize
+                    val blockRowOff = by * blocksX
+                    for (x in 1 until anaW - 1) {
+                        val idx = rowOff + x
+                        val bx = x / anaBlockSize
                         val lap = kotlin.math.abs(
-                            gray[idx - width] + gray[idx + width] + gray[idx - 1] + gray[idx + 1] - 4f * gray[idx]
+                            gray[idx - anaW] + gray[idx + anaW] + gray[idx - 1] + gray[idx + 1] - 4f * gray[idx]
                         )
-                        sharpness[idx] = lap
+                        val blockIdx = blockRowOff + bx
+                        sharpnessSums[i][blockIdx] += lap
                     }
                 }
-                sharpness
             }
 
-            val blockSize = 16
-            val outPixels = IntArray(width * height)
+            val bestImageMap = IntArray(numBlocks)
+            for (b in 0 until numBlocks) {
+                var bestIdx = validIndices[0]
+                var maxSharpness = -1f
+                for (i in validIndices) {
+                    val valSharpness = sharpnessSums[i][b]
+                    if (valSharpness > maxSharpness) {
+                        maxSharpness = valSharpness
+                        bestIdx = i
+                    }
+                }
+                bestImageMap[b] = bestIdx
+            }
 
-            val blocksX = (width + blockSize - 1) / blockSize
-            val blocksY = (height + blockSize - 1) / blockSize
+            // Ricostruisci l'immagine finale alla risoluzione targetW x targetH (risoluzione scelta)
+            val mergedBmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(mergedBmp)
+            val paint = Paint().apply {
+                isAntiAlias = false
+                isFilterBitmap = false
+            }
+
+            val srcRect = Rect()
+            val dstRect = Rect()
 
             for (by in 0 until blocksY) {
+                val anaY1 = by * anaBlockSize
+                val anaY2 = minOf((by + 1) * anaBlockSize, anaH)
+
+                val srcY1 = (anaY1.toFloat() / anaH * targetH).toInt()
+                val srcY2 = (anaY2.toFloat() / anaH * targetH).toInt()
+
                 for (bx in 0 until blocksX) {
-                    val startX = bx * blockSize
-                    val startY = by * blockSize
-                    val endX = minOf(startX + blockSize, width)
-                    val endY = minOf(startY + blockSize, height)
+                    val anaX1 = bx * anaBlockSize
+                    val anaX2 = minOf((bx + 1) * anaBlockSize, anaW)
 
-                    var bestBmpIndex = 0
-                    var maxAvgSharpness = -1f
+                    val srcX1 = (anaX1.toFloat() / anaW * targetW).toInt()
+                    val srcX2 = (anaX2.toFloat() / anaW * targetW).toInt()
 
-                    for (i in 0 until n) {
-                        val sharpness = sharpnessList[i]
-                        var sumSharpness = 0f
-                        var count = 0
-                        for (y in startY until endY) {
-                            val rowOff = y * width
-                            for (x in startX until endX) {
-                                sumSharpness += sharpness[rowOff + x]
-                                count++
-                            }
-                        }
-                        val avg = if (count > 0) sumSharpness / count else 0f
-                        if (avg > maxAvgSharpness) {
-                            maxAvgSharpness = avg
-                            bestBmpIndex = i
-                        }
-                    }
+                    val bestIdx = bestImageMap[by * blocksX + bx]
+                    val srcBmp = bitmaps[bestIdx]
 
-                    val bestPixels = pixelsList[bestBmpIndex]
-                    for (y in startY until endY) {
-                        val rowOff = y * width
-                        for (x in startX until endX) {
-                            val idx = rowOff + x
-                            outPixels[idx] = bestPixels[idx] or 0xFF000000.toInt()
-                        }
+                    if (!srcBmp.isRecycled) {
+                        srcRect.set(srcX1, srcY1, srcX2, srcY2)
+                        dstRect.set(srcX1, srcY1, srcX2, srcY2)
+
+                        canvas.drawBitmap(srcBmp, srcRect, dstRect, paint)
                     }
                 }
             }
 
-            return Bitmap.createBitmap(outPixels, width, height, Bitmap.Config.ARGB_8888)
+            return mergedBmp
         } finally {
-            for (bmp in scaledBitmapsToRecycle) {
-                try {
-                    bmp.recycle()
-                } catch (e: Exception) {}
+            for (bmp in tempBitmapsToRecycle) {
+                try { bmp.recycle() } catch (e: Exception) {}
             }
         }
     }
 
     private fun takeSequentialPhotos(requesterPeer: PeerConnection?, count: Int, currentIndex: Int, bitmapsList: MutableList<Bitmap>) {
         if (currentIndex >= count) {
+            val resLevel = currentResolutionLevel
+            val zoomProgress = zoomSeekBar.progress
             runOnUiThread {
                 statusTextView.text = "Fusione focus stacking (10 foto) in corso..."
             }
@@ -2189,7 +2359,8 @@ class MainActivity : AppCompatActivity() {
                 if (mergedBitmap != null) {
                     val opaqueMerged = makeOpaqueBitmap(mergedBitmap)
                     val stream = ByteArrayOutputStream()
-                    opaqueMerged.compress(Bitmap.CompressFormat.JPEG, 95, stream)
+                    val compressQuality = if (currentResolutionLevel >= 3) 100 else 95
+                    opaqueMerged.compress(Bitmap.CompressFormat.JPEG, compressQuality, stream)
                     var mergedBytes = stream.toByteArray()
                     if (mergedBytes.isEmpty()) {
                         val fallbackStream = ByteArrayOutputStream()
@@ -2205,6 +2376,8 @@ class MainActivity : AppCompatActivity() {
                         mergedBytes = dummyStream.toByteArray()
                         dummyBmp.recycle()
                     }
+
+                    mergedBytes = injectExifMetadata(mergedBytes, "Focus Stacking (10 Foto)", resLevel, zoomProgress = zoomProgress)
 
                     saveImageBytes(mergedBytes, "DCIM/remotecamera")
                     lastCapturedPhoto = opaqueMerged
@@ -2226,7 +2399,6 @@ class MainActivity : AppCompatActivity() {
                         bottomActionsBar.visibility = View.VISIBLE
                         scanButton.visibility = View.VISIBLE
                         editPhotoButton.visibility = View.VISIBLE
-                        recognizeLegoButton.visibility = View.VISIBLE
                         loadPhotoButton.visibility = View.VISIBLE
                         statusTextView.text = "Foto nitida unita (Focus Stacking) salvata e trasferita!"
                     }
@@ -2256,6 +2428,9 @@ class MainActivity : AppCompatActivity() {
 
             val capture = activeImageCapture
             if (capture == null) {
+                runOnUiThread {
+                    takeSequentialPhotos(requesterPeer, count, currentIndex + 1, bitmapsList)
+                }
                 return@thread
             }
 
@@ -2267,14 +2442,20 @@ class MainActivity : AppCompatActivity() {
                         val matrix = Matrix()
                         matrix.postRotate(rotation.toFloat())
                         val rotatedBitmap = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-                        val scaledBitmap = scaleBitmapMaxDimension(rotatedBitmap, 1024)
+                        val scaledBitmap = when (currentResolutionLevel) {
+                            0 -> scaleBitmapMaxDimension(rotatedBitmap, 1280)
+                            1 -> scaleBitmapMaxDimension(rotatedBitmap, 1920)
+                            else -> rotatedBitmap
+                        }
                         val opaqueBitmap = makeOpaqueBitmap(scaledBitmap)
 
                         bitmapsList.add(opaqueBitmap)
 
                         image.close()
-                        bitmap.recycle()
-                        if (rotatedBitmap !== scaledBitmap && rotatedBitmap !== opaqueBitmap) rotatedBitmap.recycle()
+                        if (!bitmap.isRecycled) bitmap.recycle()
+                        if (rotatedBitmap !== scaledBitmap && rotatedBitmap !== opaqueBitmap && !rotatedBitmap.isRecycled) {
+                            rotatedBitmap.recycle()
+                        }
 
                         takeSequentialPhotos(requesterPeer, count, currentIndex + 1, bitmapsList)
                     } catch (e: Exception) {
@@ -2491,6 +2672,21 @@ class MainActivity : AppCompatActivity() {
                         sendHttpResponse(output, "text/plain", "Foto non trovata".toByteArray(), statusCode = 404)
                     }
                 }
+                "/api/photos/info" -> {
+                    val idStr = uri.getQueryParameter("id")
+                    val id = idStr?.toIntOrNull() ?: -1
+                    val bytes = synchronized(masterCapturedPhotosList) {
+                        if (id in 0 until masterCapturedPhotosList.size) {
+                            masterCapturedPhotosList[id]
+                        } else null
+                    }
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        val infoJson = readExifMetadata(bytes)
+                        sendHttpResponse(output, "application/json", infoJson.toString().toByteArray(Charsets.UTF_8))
+                    } else {
+                        sendHttpResponse(output, "text/plain", "Foto non trovata".toByteArray(), statusCode = 404)
+                    }
+                }
                 else -> {
                     sendHttpResponse(output, "text/plain", "Endpoint non trovato".toByteArray(), statusCode = 404)
                 }
@@ -2624,15 +2820,34 @@ class MainActivity : AppCompatActivity() {
                     /* Modal Fullscreen Overlay */
                     .modal-overlay { display: none; position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(0, 0, 0, 0.94); z-index: 9999; justify-content: space-between; align-items: center; flex-direction: column; padding: 16px; backdrop-filter: blur(4px); }
                     .modal-overlay.active { display: flex; }
-                    .modal-header { width: 100%; display: flex; justify-content: space-between; align-items: center; max-width: 1000px; padding: 4px 8px; }
+                    .modal-header { width: 100%; display: flex; justify-content: space-between; align-items: center; max-width: 1250px; padding: 4px 8px; }
                     .modal-counter { font-size: 1.1rem; font-weight: 600; color: #4CAF50; }
                     .modal-close { font-size: 2rem; color: #FFF; cursor: pointer; background: rgba(255,255,255,0.1); border-radius: 50%; width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; transition: background 0.2s; user-select: none; }
                     .modal-close:hover { background: rgba(255,255,255,0.3); }
-                    .modal-body { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; max-width: 1100px; position: relative; gap: 12px; }
+                    .modal-body { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; max-width: 1250px; position: relative; gap: 12px; }
                     .modal-nav-btn { background: rgba(255, 255, 255, 0.15); color: #FFF; border: 1px solid rgba(255, 255, 255, 0.3); font-size: 1.8rem; width: 48px; height: 48px; border-radius: 50%; cursor: pointer; display: flex; align-items: center; justify-content: center; transition: all 0.2s; user-select: none; z-index: 10000; flex-shrink: 0; }
                     .modal-nav-btn:hover { background: #4CAF50; border-color: #4CAF50; transform: scale(1.1); }
-                    .modal-img-container { display: flex; justify-content: center; align-items: center; max-width: 85vw; max-height: 75vh; }
+                    .modal-content-wrapper { display: flex; flex-direction: row; align-items: center; justify-content: center; max-width: 90vw; max-height: 75vh; gap: 16px; width: 100%; }
+                    .modal-img-container { display: flex; justify-content: center; align-items: center; max-width: 65vw; max-height: 75vh; flex: 1; }
                     .modal-img { max-width: 100%; max-height: 75vh; object-fit: contain; border-radius: 8px; box-shadow: 0 8px 32px rgba(0,0,0,0.9); border: 1px solid #333; }
+                    
+                    /* Info Panel per Caratteristiche e Tag EXIF */
+                    .modal-info-panel { background: #1E1E1E; border: 1px solid #333; border-radius: 12px; padding: 16px; width: 320px; max-height: 75vh; overflow-y: auto; color: #E0E0E0; font-size: 0.85rem; display: flex; flex-direction: column; gap: 10px; flex-shrink: 0; box-shadow: 0 4px 20px rgba(0,0,0,0.6); scrollbar-width: thin; scrollbar-color: #4CAF50 #222; }
+                    .info-title { font-size: 1rem; font-weight: 700; color: #4CAF50; border-bottom: 1px solid #333; padding-bottom: 8px; display: flex; align-items: center; gap: 6px; }
+                    .info-content { display: flex; flex-direction: column; gap: 8px; }
+                    .info-row { display: flex; flex-direction: column; background: #262626; padding: 8px 10px; border-radius: 6px; border-left: 3px solid #4CAF50; }
+                    .info-key { font-size: 0.75rem; color: #888; text-transform: uppercase; font-weight: 700; letter-spacing: 0.5px; }
+                    .info-val { font-size: 0.9rem; color: #FFF; font-weight: 500; word-break: break-word; margin-top: 2px; }
+                    .info-loading { color: #AAA; font-style: italic; text-align: center; padding: 20px 0; }
+                    .info-empty { color: #888; font-style: italic; text-align: center; padding: 20px 0; }
+
+                    @media (max-width: 768px) {
+                        .modal-content-wrapper { flex-direction: column; max-height: 80vh; overflow-y: auto; }
+                        .modal-img-container { max-width: 90vw; max-height: 50vh; }
+                        .modal-img { max-height: 50vh; }
+                        .modal-info-panel { width: 100%; max-width: 90vw; max-height: 250px; }
+                    }
+
                     .modal-actions { margin-top: 8px; display: flex; gap: 12px; }
                 </style>
             </head>
@@ -2689,8 +2904,16 @@ class MainActivity : AppCompatActivity() {
                     </div>
                     <div class="modal-body" onclick="event.stopPropagation();">
                         <button class="modal-nav-btn" onclick="prevPhoto()" title="Foto precedente (Freccia Sinistra)">❮</button>
-                        <div class="modal-img-container">
-                            <img id="modalImg" class="modal-img" src="" alt="Foto Pieno Schermo" />
+                        <div class="modal-content-wrapper">
+                            <div class="modal-img-container">
+                                <img id="modalImg" class="modal-img" src="" alt="Foto Pieno Schermo" />
+                            </div>
+                            <div class="modal-info-panel" id="modalInfoPanel">
+                                <div class="info-title">📋 Caratteristiche & Tag EXIF</div>
+                                <div id="modalInfoContent" class="info-content">
+                                    <div class="info-loading">Caricamento tag EXIF in corso...</div>
+                                </div>
+                            </div>
                         </div>
                         <button class="modal-nav-btn" onclick="nextPhoto()" title="Foto successiva (Freccia Destra)">❯</button>
                     </div>
@@ -2773,7 +2996,46 @@ class MainActivity : AppCompatActivity() {
                         const photo = currentPhotos[index];
                         document.getElementById('modalImg').src = photo.url;
                         document.getElementById('modalCounter').innerText = "Foto " + (index + 1) + " di " + currentPhotos.length;
+                        
+                        const infoContent = document.getElementById('modalInfoContent');
+                        infoContent.innerHTML = '<div class="info-loading">Caricamento tag EXIF in corso...</div>';
+
                         document.getElementById('modalOverlay').classList.add('active');
+
+                        fetch('/api/photos/info?id=' + photo.id)
+                            .then(r => r.json())
+                            .then(info => {
+                                if (currentModalIndex !== index) return;
+                                infoContent.innerHTML = '';
+                                if (!info || !info.tags || Object.keys(info.tags).length === 0) {
+                                    infoContent.innerHTML = '<div class="info-empty">Nessun tag EXIF trovato</div>';
+                                    return;
+                                }
+                                const tags = info.tags;
+                                for (const key in tags) {
+                                    if (tags.hasOwnProperty(key)) {
+                                        const row = document.createElement('div');
+                                        row.className = 'info-row';
+                                        
+                                        const kEl = document.createElement('div');
+                                        kEl.className = 'info-key';
+                                        kEl.innerText = key;
+                                        
+                                        const vEl = document.createElement('div');
+                                        vEl.className = 'info-val';
+                                        vEl.innerText = tags[key];
+                                        
+                                        row.appendChild(kEl);
+                                        row.appendChild(vEl);
+                                        infoContent.appendChild(row);
+                                    }
+                                }
+                            })
+                            .catch(err => {
+                                if (currentModalIndex === index) {
+                                    infoContent.innerHTML = '<div class="info-empty">Errore caricamento dettagli</div>';
+                                }
+                            });
                     }
 
                     function closeModal() {
@@ -2975,7 +3237,6 @@ class MainActivity : AppCompatActivity() {
                                         remoteImageView.visibility = View.VISIBLE
                                         cameraContainer.visibility = View.VISIBLE
                                         editPhotoButton.visibility = View.VISIBLE
-                                        recognizeLegoButton.visibility = View.VISIBLE
 
                                         if (isPendingLegoRecognition) {
                                             isPendingLegoRecognition = false

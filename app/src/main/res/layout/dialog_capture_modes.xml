@@ -120,7 +120,54 @@
         </LinearLayout>
     </LinearLayout>
 
-    <!-- Option 3: Riconosci Mattoncino Lego -->
+    <!-- Option 3: Scatto Notturno (Astro Stacking) -->
+    <LinearLayout
+        android:id="@+id/optionAstroStacking"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:padding="16dp"
+        android:layout_marginBottom="12dp"
+        android:background="@drawable/capture_mode_option_bg"
+        android:clickable="true"
+        android:focusable="true">
+
+        <ImageView
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:src="@android:drawable/ic_menu_compass"
+            android:background="@drawable/circle_button_background"
+            android:padding="8dp"
+            android:contentDescription="Scatto Notturno Astro Stacking"
+            app:tint="#9C27B0" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical"
+            android:layout_marginStart="16dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="🌌 Scatto Notturno (Astro Stacking)"
+                android:textColor="#FFFFFF"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Allinea ed unisce più esposizioni notturne riducendo il rumore e risaltando le stelle"
+                android:textColor="#AAAAAA"
+                android:textSize="12sp"
+                android:layout_marginTop="2dp" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- Option 4: Riconosci Mattoncino Lego -->
     <LinearLayout
         android:id="@+id/optionRecognizeLego"
         android:layout_width="match_parent"

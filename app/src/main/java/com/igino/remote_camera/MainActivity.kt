@@ -32,6 +32,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageButton
@@ -2066,6 +2067,7 @@ class MainActivity : AppCompatActivity() {
 
         val optionSingleShot = view.findViewById<View>(R.id.optionSingleShot)
         val optionFocusStacking = view.findViewById<View>(R.id.optionFocusStacking)
+        val optionAstroStacking = view.findViewById<View>(R.id.optionAstroStacking)
         val optionRecognizeLego = view.findViewById<View>(R.id.optionRecognizeLego)
         val cancelButton = view.findViewById<View>(R.id.cancelBottomSheetButton)
 
@@ -2090,6 +2092,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        optionAstroStacking.setOnClickListener {
+            dialog.dismiss()
+            showAstroStackingSettingsDialog()
+        }
+
         optionRecognizeLego.setOnClickListener {
             dialog.dismiss()
             if (isMaster) {
@@ -2110,6 +2117,389 @@ class MainActivity : AppCompatActivity() {
             dialog.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)?.setBackgroundColor(Color.TRANSPARENT)
         }
         dialog.show()
+    }
+
+    private fun showAstroStackingSettingsDialog() {
+        val dialog = AlertDialog.Builder(this).create()
+        val view = layoutInflater.inflate(R.layout.dialog_astro_settings, null)
+
+        val frameCountText = view.findViewById<TextView>(R.id.astroFrameCountText)
+        val frameSeekBar = view.findViewById<SeekBar>(R.id.astroFrameSeekBar)
+        val delayText = view.findViewById<TextView>(R.id.astroDelayText)
+        val delaySeekBar = view.findViewById<SeekBar>(R.id.astroDelaySeekBar)
+        val alignCheckBox = view.findViewById<CheckBox>(R.id.astroAlignCheckBox)
+        val cancelButton = view.findViewById<Button>(R.id.astroCancelButton)
+        val startButton = view.findViewById<Button>(R.id.astroStartButton)
+
+        frameSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                frameCountText.text = "$progress foto"
+            }
+            override fun onStartTrackingTouch(sb: SeekBar?) {}
+            override fun onStopTrackingTouch(sb: SeekBar?) {}
+        })
+
+        delaySeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                delayText.text = String.format(Locale.US, "%.1f sec", progress / 10f)
+            }
+            override fun onStartTrackingTouch(sb: SeekBar?) {}
+            override fun onStopTrackingTouch(sb: SeekBar?) {}
+        })
+
+        cancelButton.setOnClickListener {
+            dialog.dismiss()
+        }
+
+        startButton.setOnClickListener {
+            dialog.dismiss()
+            val count = frameSeekBar.progress
+            val delayMs = (delaySeekBar.progress * 100L)
+            val doAlign = alignCheckBox.isChecked
+
+            if (isMaster) {
+                takeAstroSequentialPhotos(null, count, 0, delayMs, doAlign, mutableListOf())
+            } else {
+                statusTextView.text = "Richiesta Scatto Notturno ($count foto) al Master..."
+                sendControlMessageToMaster("CMD_TAKE_ASTRO:$count:$delayMs:$doAlign")
+            }
+        }
+
+        dialog.setView(view)
+        dialog.show()
+    }
+
+    private fun takeAstroSequentialPhotos(
+        requesterPeer: PeerConnection?,
+        count: Int,
+        currentIndex: Int,
+        delayMs: Long,
+        doAlign: Boolean,
+        bitmapsList: MutableList<Bitmap>
+    ) {
+        if (currentIndex >= count) {
+            runOnUiThread {
+                statusTextView.text = "Elaborazione Scatto Notturno (Astro Stacking $count foto)..."
+            }
+            thread {
+                try {
+                    val mergedBitmap = processAstroStacking(bitmapsList, doAlign)
+                    if (mergedBitmap != null) {
+                        val opaqueMerged = makeOpaqueBitmap(mergedBitmap)
+                        val stream = ByteArrayOutputStream()
+                        val compressQuality = if (currentResolutionLevel >= 3) 100 else 95
+                        opaqueMerged.compress(Bitmap.CompressFormat.JPEG, compressQuality, stream)
+                        var mergedBytes = stream.toByteArray()
+                        if (mergedBytes.isEmpty()) {
+                            val fallbackStream = ByteArrayOutputStream()
+                            opaqueMerged.compress(Bitmap.CompressFormat.JPEG, 80, fallbackStream)
+                            mergedBytes = fallbackStream.toByteArray()
+                        }
+
+                        mergedBytes = injectExifMetadata(
+                            bytes = mergedBytes,
+                            modeName = "Scatto Notturno (Astro Stacking $count Foto)",
+                            extraComment = "Allineamento Stelle: $doAlign, Fotogrammi: $count, Precisione: 32-bit Float"
+                        )
+
+                        saveImageBytes(mergedBytes, "DCIM/remotecamera")
+                        lastCapturedPhoto = opaqueMerged
+
+                        if (requesterPeer != null) {
+                            sendDataToPeer(requesterPeer, 3, mergedBytes)
+                        } else {
+                            val slaves = synchronized(connectedPeers) { connectedPeers.values.filter { it.role == "SLAVE" } }
+                            for (slave in slaves) {
+                                sendDataToPeer(slave, 3, mergedBytes)
+                            }
+                        }
+
+                        runOnUiThread {
+                            remoteImageView.setImageBitmap(opaqueMerged)
+                            remoteImageView.visibility = View.VISIBLE
+                            cameraContainer.visibility = View.VISIBLE
+                            localPreviewView.visibility = View.GONE
+                            bottomActionsBar.visibility = View.VISIBLE
+                            scanButton.visibility = View.VISIBLE
+                            editPhotoButton.visibility = View.VISIBLE
+                            loadPhotoButton.visibility = View.VISIBLE
+                            statusTextView.text = "Foto Notturna Astro Stacking ($count foto) elaborata e salvata!"
+                        }
+                    } else {
+                        runOnUiThread {
+                            statusTextView.text = "Errore elaborazione foto notturna"
+                        }
+                    }
+                } catch (e: Throwable) {
+                    Log.e("RemoteCamera", "Errore astro stacking: ${e.message}", e)
+                    runOnUiThread {
+                        statusTextView.text = "Errore elaborazione foto notturna"
+                    }
+                } finally {
+                    for (bmp in bitmapsList) {
+                        try { if (!bmp.isRecycled) bmp.recycle() } catch (e: Exception) {}
+                    }
+                    bitmapsList.clear()
+                }
+            }
+            return
+        }
+
+        runOnUiThread {
+            statusTextView.text = "Scatto Notturno ${currentIndex + 1}/$count in corso..."
+        }
+
+        thread {
+            if (currentIndex > 0 && delayMs > 0) {
+                Thread.sleep(delayMs)
+            }
+
+            val capture = activeImageCapture
+            if (capture == null) {
+                runOnUiThread {
+                    takeAstroSequentialPhotos(requesterPeer, count, currentIndex + 1, delayMs, doAlign, bitmapsList)
+                }
+                return@thread
+            }
+
+            capture.takePicture(cameraExecutor, object : ImageCapture.OnImageCapturedCallback() {
+                override fun onCaptureSuccess(image: ImageProxy) {
+                    try {
+                        val bitmap = image.toBitmap()
+                        val rotation = image.imageInfo.rotationDegrees
+                        val matrix = Matrix()
+                        matrix.postRotate(rotation.toFloat())
+                        val rotatedBitmap = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+                        val scaledBitmap = when (currentResolutionLevel) {
+                            0 -> scaleBitmapMaxDimension(rotatedBitmap, 1280)
+                            1 -> scaleBitmapMaxDimension(rotatedBitmap, 1920)
+                            else -> rotatedBitmap
+                        }
+                        val opaqueBitmap = makeOpaqueBitmap(scaledBitmap)
+
+                        bitmapsList.add(opaqueBitmap)
+
+                        image.close()
+                        if (!bitmap.isRecycled) bitmap.recycle()
+                        if (rotatedBitmap !== scaledBitmap && rotatedBitmap !== opaqueBitmap && !rotatedBitmap.isRecycled) {
+                            rotatedBitmap.recycle()
+                        }
+
+                        runOnUiThread {
+                            takeAstroSequentialPhotos(requesterPeer, count, currentIndex + 1, delayMs, doAlign, bitmapsList)
+                        }
+                    } catch (e: Exception) {
+                        Log.e("RemoteCamera", "Errore scatto notturno: ${e.message}")
+                        runOnUiThread {
+                            takeAstroSequentialPhotos(requesterPeer, count, currentIndex + 1, delayMs, doAlign, bitmapsList)
+                        }
+                    }
+                }
+
+                override fun onError(exception: ImageCaptureException) {
+                    Log.e("RemoteCamera", "Scatto foto notturna fallito: ${exception.message}")
+                    runOnUiThread {
+                        takeAstroSequentialPhotos(requesterPeer, count, currentIndex + 1, delayMs, doAlign, bitmapsList)
+                    }
+                }
+            })
+        }
+    }
+
+    private fun processAstroStacking(bitmaps: List<Bitmap>, doAlign: Boolean): Bitmap? {
+        if (bitmaps.isEmpty()) return null
+        val width = bitmaps[0].width
+        val height = bitmaps[0].height
+        if (width <= 0 || height <= 0) return null
+
+        val numFrames = bitmaps.size
+        val numPixels = width * height
+
+        val offsetsX = IntArray(numFrames) { 0 }
+        val offsetsY = IntArray(numFrames) { 0 }
+
+        if (doAlign && numFrames > 1) {
+            val refStars = detectStarCentroids(bitmaps[0])
+            for (i in 1 until numFrames) {
+                if (bitmaps[i].isRecycled) continue
+                val frameStars = detectStarCentroids(bitmaps[i])
+                val (dx, dy) = computeTranslationOffset(refStars, frameStars)
+                offsetsX[i] = dx
+                offsetsY[i] = dy
+            }
+        }
+
+        val outputPixels = IntArray(numPixels)
+        val frameRowPixels = Array(numFrames) { IntArray(width) }
+
+        val rBuf = FloatArray(numFrames)
+        val gBuf = FloatArray(numFrames)
+        val bBuf = FloatArray(numFrames)
+
+        for (y in 0 until height) {
+            val validFrameRows = BooleanArray(numFrames)
+            for (f in 0 until numFrames) {
+                val bmp = bitmaps[f]
+                if (bmp.isRecycled) continue
+                val srcY = y + offsetsY[f]
+                if (srcY in 0 until height) {
+                    bmp.getPixels(frameRowPixels[f], 0, width, 0, srcY, width, 1)
+                    validFrameRows[f] = true
+                }
+            }
+
+            val dstRowOff = y * width
+            for (x in 0 until width) {
+                var sampleCount = 0
+                for (f in 0 until numFrames) {
+                    if (!validFrameRows[f]) continue
+                    val srcX = x + offsetsX[f]
+                    if (srcX in 0 until width) {
+                        val p = frameRowPixels[f][srcX]
+                        rBuf[sampleCount] = ((p shr 16) and 0xFF) / 255f
+                        gBuf[sampleCount] = ((p shr 8) and 0xFF) / 255f
+                        bBuf[sampleCount] = (p and 0xFF) / 255f
+                        sampleCount++
+                    }
+                }
+
+                if (sampleCount > 0) {
+                    rBuf.sort(0, sampleCount)
+                    gBuf.sort(0, sampleCount)
+                    bBuf.sort(0, sampleCount)
+
+                    val medianIdx = sampleCount / 2
+                    val medR = rBuf[medianIdx]
+                    val medG = gBuf[medianIdx]
+                    val medB = bBuf[medianIdx]
+
+                    val stretchedR = astroCurveStretch(medR)
+                    val stretchedG = astroCurveStretch(medG)
+                    val stretchedB = astroCurveStretch(medB)
+
+                    val ir = (stretchedR * 255f).toInt().coerceIn(0, 255)
+                    val ig = (stretchedG * 255f).toInt().coerceIn(0, 255)
+                    val ib = (stretchedB * 255f).toInt().coerceIn(0, 255)
+
+                    outputPixels[dstRowOff + x] = Color.rgb(ir, ig, ib)
+                } else {
+                    outputPixels[dstRowOff + x] = Color.BLACK
+                }
+            }
+        }
+
+        return Bitmap.createBitmap(outputPixels, width, height, Bitmap.Config.ARGB_8888)
+    }
+
+    private data class StarPoint(val x: Float, val y: Float, val brightness: Float)
+
+    private fun detectStarCentroids(bmp: Bitmap): List<StarPoint> {
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= 0 || h <= 0) return emptyList()
+
+        val maxDim = 1280
+        val scale = if (w > maxDim || h > maxDim) maxDim.toFloat() / Math.max(w, h) else 1f
+        val targetW = (w * scale).toInt().coerceAtLeast(1)
+        val targetH = (h * scale).toInt().coerceAtLeast(1)
+
+        val workingBmp = if (scale < 1f) {
+            Bitmap.createScaledBitmap(bmp, targetW, targetH, true)
+        } else {
+            bmp
+        }
+
+        val sw = workingBmp.width
+        val sh = workingBmp.height
+        val pixels = IntArray(sw * sh)
+        workingBmp.getPixels(pixels, 0, sw, 0, 0, sw, sh)
+
+        if (workingBmp !== bmp && !workingBmp.isRecycled) {
+            workingBmp.recycle()
+        }
+
+        val stars = mutableListOf<StarPoint>()
+        val step = 4
+        val threshold = 180f
+        val invScale = 1f / scale
+
+        for (y in step until sh - step step step) {
+            val row = y * sw
+            for (x in step until sw - step step step) {
+                val p = pixels[row + x]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                val luma = 0.299f * r + 0.587f * g + 0.114f * b
+
+                if (luma > threshold) {
+                    var isMax = true
+                    for (dy in -step..step step step) {
+                        for (dx in -step..step step step) {
+                            if (dx == 0 && dy == 0) continue
+                            val np = pixels[(y + dy) * sw + (x + dx)]
+                            val nLuma = 0.299f * ((np shr 16) and 0xFF) + 0.587f * ((np shr 8) and 0xFF) + 0.114f * (np and 0xFF)
+                            if (nLuma >= luma) {
+                                isMax = false
+                                break
+                            }
+                        }
+                        if (!isMax) break
+                    }
+                    if (isMax) {
+                        stars.add(StarPoint(x * invScale, y * invScale, luma))
+                    }
+                }
+            }
+        }
+        return stars.sortedByDescending { it.brightness }.take(30)
+    }
+
+    private fun computeTranslationOffset(refStars: List<StarPoint>, frameStars: List<StarPoint>): Pair<Int, Int> {
+        if (refStars.isEmpty() || frameStars.isEmpty()) return Pair(0, 0)
+
+        val deltasX = mutableListOf<Float>()
+        val deltasY = mutableListOf<Float>()
+
+        for (ref in refStars) {
+            var closestDistSq = 2500f
+            var bestDx = 0f
+            var bestDy = 0f
+
+            for (fStar in frameStars) {
+                val dx = ref.x - fStar.x
+                val dy = ref.y - fStar.y
+                val distSq = dx * dx + dy * dy
+                if (distSq < closestDistSq) {
+                    closestDistSq = distSq
+                    bestDx = dx
+                    bestDy = dy
+                }
+            }
+
+            if (closestDistSq < 2500f) {
+                deltasX.add(bestDx)
+                deltasY.add(bestDy)
+            }
+        }
+
+        if (deltasX.isEmpty()) return Pair(0, 0)
+
+        deltasX.sort()
+        deltasY.sort()
+        val medianDx = deltasX[deltasX.size / 2].toInt()
+        val medianDy = deltasY[deltasY.size / 2].toInt()
+
+        return Pair(medianDx, medianDy)
+    }
+
+    private fun astroCurveStretch(v: Float): Float {
+        if (v <= 0f) return 0f
+        if (v >= 1f) return 1f
+        val m = 0.15f
+        val num = (m - 1f) * v
+        val den = (2f * m - 1f) * v - m
+        return if (den != 0f) (num / den).coerceIn(0f, 1f) else v
     }
 
     private fun takeHighResPhoto(requesterPeer: PeerConnection?) {
@@ -2580,6 +2970,14 @@ class MainActivity : AppCompatActivity() {
                     }
                     sendHttpResponse(output, "text/plain", "Comando 10 foto sequenziali (Focus Stacking) avviato".toByteArray())
                 }
+                "/api/take_astro_photo" -> {
+                    val countStr = uri.getQueryParameter("count")
+                    val count = countStr?.toIntOrNull() ?: 10
+                    runOnUiThread {
+                        takeAstroSequentialPhotos(null, count, 0, 2000L, true, mutableListOf())
+                    }
+                    sendHttpResponse(output, "text/plain", "Comando Scatto Notturno Astro Stacking ($count foto) avviato".toByteArray())
+                }
                 "/api/switch_camera" -> {
                     runOnUiThread {
                         toggleNextCamera()
@@ -2865,6 +3263,7 @@ class MainActivity : AppCompatActivity() {
                         <div class="btn-grid">
                             <button class="btn-capture" onclick="sendCommand('/api/take_photo')">📸 Scatta Foto</button>
                             <button class="btn-stack" onclick="sendCommand('/api/take_10_photos')">📸 10 Foto (Stack)</button>
+                            <button style="background: #4A148C; border-color: #9C27B0;" onclick="sendCommand('/api/take_astro_photo')">🌌 Notturno (Astro)</button>
                             <button onclick="sendCommand('/api/switch_camera')">🔄 Cambia Camera</button>
                             <button class="btn-lego" onclick="sendCommand('/api/recognize_lego')">🧩 Riconosci Lego</button>
                         </div>
@@ -3450,6 +3849,17 @@ class MainActivity : AppCompatActivity() {
             if (isMaster) {
                 enableAutofocus(false)
                 takeSequentialPhotos(peer, 10, 0, mutableListOf())
+            }
+
+        } else if (message.startsWith("CMD_TAKE_ASTRO:")) {
+            val parts = message.substringAfter("CMD_TAKE_ASTRO:").split(":")
+            val count = parts.getOrNull(0)?.toIntOrNull() ?: 10
+            val delayMs = parts.getOrNull(1)?.toLongOrNull() ?: 2000L
+            val doAlign = parts.getOrNull(2)?.toBooleanStrictOrNull() ?: true
+            if (isMaster) {
+                runOnUiThread {
+                    takeAstroSequentialPhotos(peer, count, 0, delayMs, doAlign, mutableListOf())
+                }
             }
 
         } else if (message == "CMD_AF_ON") {
